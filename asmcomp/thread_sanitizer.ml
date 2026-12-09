@@ -163,6 +163,12 @@ let wrap_entry_exit expr =
   in
   Csequence (call_entry, insert_call_exit true expr)
 
+let wrap_phrase (phrase : Cmm.phrase) =
+  match phrase with
+  | Cfunction cf when Config.tsan ->
+      Cfunction { cf with fun_body = wrap_entry_exit cf.fun_body }
+  | Cfunction _ | Cdata _ -> phrase
+
 let instrument body =
   let rec aux = function
     | Cop

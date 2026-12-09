@@ -163,6 +163,11 @@ Working version
 
 ### Bug fixes:
 
+- #15450, #?????: with TSan, raising an exception or performing an effect
+  through caml_applyN could crash the program, because the generic functions
+  were not instrumented.
+  (Tim McGilchrist, report by Thomas Gazagnaire, review by ?????)
+
 - #15397, #15492, #15493: Fix two ThreadSanitizer reports in the runtime: a
   data race on block headers between promotion and marking, and an abort at
   exit in the child of Unix.fork with OCAMLRUNPARAM=c=1.

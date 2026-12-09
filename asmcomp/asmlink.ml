@@ -215,17 +215,11 @@ let make_startup_file ~log units_list ~crc_interfaces =
   Emit.begin_assembly ();
   let name_list =
     List.flatten (List.map (fun (info,_,_) -> info.ui_defines) units_list) in
-  let wrap_tsan (phrase : Cmm.phrase) =
-    match phrase with
-    | Cfunction ({ fun_body; _ } as cf) when Config.tsan ->
-        Cmm.Cfunction
-          { cf with fun_body = Thread_sanitizer.wrap_entry_exit fun_body }
-    | phrase -> phrase
-  in
-  List.iter (fun phrase -> compile_phrase (wrap_tsan phrase))
-    (Cmm_helpers.entry_point name_list);
+  let compile_wrapped phrase =
+    compile_phrase (Thread_sanitizer.wrap_phrase phrase) in
+  List.iter compile_wrapped (Cmm_helpers.entry_point name_list);
   let units = List.map (fun (info,_,_) -> info) units_list in
-  List.iter compile_phrase
+  List.iter compile_wrapped
     (Cmm_helpers.emit_preallocated_blocks [] (* add gc_roots (for dynlink) *)
       (Cmm_helpers.generic_functions false units));
   Array.iteri
@@ -255,7 +249,7 @@ let make_shared_startup_file ~log units =
   Location.input_name := "caml_startup";
   Compilenv.reset "_shared_startup";
   Emit.begin_assembly ();
-  List.iter compile_phrase
+  List.iter (fun phrase -> compile_phrase (Thread_sanitizer.wrap_phrase phrase))
     (Cmm_helpers.emit_preallocated_blocks [] (* add gc_roots (for dynlink) *)
       (Cmm_helpers.generic_functions true (List.map fst units)));
   compile_phrase (Cmm_helpers.plugin_header units);
