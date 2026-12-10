@@ -46,6 +46,10 @@ val instrument : Cmm.expression -> Cmm.expression
     [__tsan_func_exit] is inserted before that call. *)
 val wrap_entry_exit : Cmm.expression -> Cmm.expression
 
+(** Apply [wrap_entry_exit] to the body of a function when TSan is enabled.
+    Other phrases are returned unchanged. *)
+val wrap_phrase : Cmm.phrase -> Cmm.phrase
+
 (** Call to [__tsan_init], which should be called at least once in the compiled
     program, before other [__tsan_*] API functions. [__tsan_init] is
     idempotent, i.e. can be called more than once without consequences. *)

@@ -2965,6 +2965,7 @@ asmcomp/afl_instrument.cmi : \
 asmcomp/asmgen.cmo : \
     parsing/unit_info.cmi \
     lambda/translmod.cmi \
+    asmcomp/thread_sanitizer.cmi \
     asmcomp/split.cmi \
     asmcomp/spill.cmi \
     asmcomp/selection.cmi \
@@ -3012,6 +3013,7 @@ asmcomp/asmgen.cmo : \
 asmcomp/asmgen.cmx : \
     parsing/unit_info.cmx \
     lambda/translmod.cmx \
+    asmcomp/thread_sanitizer.cmx \
     asmcomp/split.cmx \
     asmcomp/spill.cmx \
     asmcomp/selection.cmx \
@@ -3826,6 +3828,7 @@ asmcomp/strmatch.cmi : \
     asmcomp/cmm.cmi
 asmcomp/thread_sanitizer.cmo : \
     lambda/debuginfo.cmi \
+    utils/config.cmi \
     asmcomp/cmm_helpers.cmi \
     asmcomp/cmm.cmi \
     middle_end/backend_var.cmi \
@@ -3833,6 +3836,7 @@ asmcomp/thread_sanitizer.cmo : \
     asmcomp/thread_sanitizer.cmi
 asmcomp/thread_sanitizer.cmx : \
     lambda/debuginfo.cmx \
+    utils/config.cmx \
     asmcomp/cmm_helpers.cmx \
     asmcomp/cmm.cmx \
     middle_end/backend_var.cmx \

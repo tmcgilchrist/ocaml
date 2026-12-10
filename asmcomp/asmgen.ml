@@ -210,7 +210,7 @@ let compile_genfuns ~log f =
   List.iter
     (function
        | (Cfunction {fun_name = name}) as ph when f name ->
-           compile_phrase ~log ph
+           compile_phrase ~log (Thread_sanitizer.wrap_phrase ph)
        | _ -> ())
     (Cmm_helpers.generic_functions true [Compilenv.current_unit_infos ()])
 
