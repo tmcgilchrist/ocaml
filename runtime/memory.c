@@ -180,6 +180,69 @@
    RCU dereference. We do not currently have such a document.
 */
 
+/* Note [Write barrier]
+   ~~~~~~~~~~~~~~~~~~~~
+   Storing a value that may be a pointer into a field of a block that
+   is not young (a major or static block) must go through
+   [write_barrier], via [caml_modify], [caml_atomic_exchange_field] or
+   [caml_atomic_cas_field]. The barrier serves both collectors:
+
+   - Remembered set (minor GC). When a young value is stored into a
+     non-young block, the address of the field is added to this
+     domain's [major_ref] table. The next minor collection treats each
+     recorded field as a root: it promotes the young value and updates
+     the field. Without the entry, a young block reachable only from
+     the major heap would be lost and the field would point into a
+     reused minor heap.
+
+   - Deletion barrier (major GC). Marking is snapshot-at-the-beginning:
+     it starts in a STW section, with every minor heap empty, by
+     marking the roots, and blocks allocated or promoted while marking
+     are already marked. Every block reachable when marking started
+     must be marked before marking ends. When marking has started, the
+     barrier therefore darkens the major block being overwritten (marks
+     it and pushes it on this domain's mark stack). Without this, the
+     mutator could copy a pointer to an unmarked block X out of a field
+     that the marker has not scanned yet, into a root or an
+     already-scanned block, and then overwrite that field: X would never
+     be marked, and would be swept while still reachable.
+
+   The tests are done in this order:
+   (1) [obj] is young: nothing to do. Young blocks are scanned in full
+       when promoted, and none of them is in the snapshot, since the
+       minor heaps were empty when marking started.
+   (2) The old value is a young block: return. Whichever domain stored
+       that young value recorded the field at the time (caml_modify,
+       caml_initialize or an atomic), during the current minor cycle,
+       since all the minor heaps are emptied together. That entry
+       covers whatever is stored now. The young value needs no
+       darkening, for the reason given in (1).
+   (3) The old value is a major block and [caml_marking_started()]:
+       darken it.
+   (4) The new value is young: record the field in [major_ref].
+
+   (W1) The barrier is called as a noalloc function and contains no
+        safepoint. Minor collections, GC phase changes and the end of
+        marking all happen in STW sections, so none of them can happen
+        between reading the old value, the barrier and the store. Hence
+        [caml_modify] may run the barrier before its store, and the
+        atomics after theirs (with the value the RMW actually replaced):
+        the collectors cannot tell the two orders apart.
+   (W2) A field can be recorded several times, by several domains.
+        Duplicate entries are harmless: once the first has been
+        processed the field no longer holds a young value.
+   (W3) [caml_initialize] runs only step (4): the field it fills held
+        no pointer, so there is nothing to darken.
+   (W4) The compiler emits a plain store, with no barrier, only when
+        the type guarantees an immediate ([assignment_kind] in
+        cmm_helpers.ml): the old value is then immediate too, so there
+        is nothing to darken or record (see Note [MM] for the store's
+        ordering). C code overwriting a field that may hold a pointer
+        must use [caml_modify] even to store an immediate. Ephemeron
+        fields have their own barrier ([ephe_write_barrier] in weak.c),
+        which only records the field in [ephe_ref].
+*/
+
 Caml_inline void write_barrier(
   value obj, intnat field, value old_val, value new_val)
 {
@@ -213,6 +276,7 @@ CAMLexport CAMLweakdef void caml_modify (volatile value *fp, value val)
   caml_tsan_func_entry(__builtin_return_address(0));
 #endif
 
+  /* See Note [Write barrier] */
   write_barrier((value)fp, 0, *fp, val);
 
   /* See Note [MM] above */
@@ -311,6 +375,7 @@ CAMLexport CAMLweakdef void caml_initialize (volatile value *fp, value val)
              || *fp == Debug_uninit_minor);
 #endif
   *fp = val;
+  /* See Note [Write barrier], (W3) */
   if (!Is_young((value)fp) && Is_block_and_young (val))
     Ref_table_add(&Caml_state->minor_tables->major_ref, fp);
 }
@@ -345,6 +410,7 @@ CAMLprim value caml_atomic_exchange_field (value obj, value vfield, value v)
     ret = atomic_exchange(&Op_atomic_val(obj)[field], v);
     atomic_thread_fence(memory_order_release); /* generates `dmb ish` on Arm64*/
   }
+  /* See Note [Write barrier], (W1) */
   write_barrier(obj, field, ret, v);
   return ret;
 }
@@ -373,6 +439,7 @@ CAMLprim value caml_atomic_cas_field (
     int cas_ret = atomic_compare_exchange_strong(p, &oldval, newval);
     atomic_thread_fence(memory_order_release); /* generates `dmb ish` on Arm64*/
     if (cas_ret) {
+      /* See Note [Write barrier], (W1) */
       write_barrier(obj, field, oldval, newval);
       return Val_true;
     } else {

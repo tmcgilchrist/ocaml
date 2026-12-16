@@ -25,6 +25,57 @@ DOMAIN_STATE(atomic_uintnat, young_limit)
  * setting [young_limit] to anything else than UINTNAT_MAX should only
  * be done via [caml_reset_young_limit] by the domain itself. */
 
+/* Note [Allocation triggers and young_limit]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A domain allocates in its minor heap arena [young_start, young_end)
+   from the top down: a small allocation subtracts the block size
+   (header included) from [young_ptr] and then compares [young_ptr]
+   with [young_limit]. If [young_ptr < young_limit], the allocation
+   takes the slow path ([caml_call_gc] and [caml_garbage_collection]
+   from native code, [caml_alloc_small_dispatch] from C and bytecode).
+   The polls that the native-code compiler inserts do the same
+   comparison without the subtraction (and also fail when [young_ptr ==
+   young_limit]). This one comparison serves four
+   purposes, distinguished by the value stored in [young_limit]:
+
+   (1) The arena is full: [young_trigger == young_start].
+   (2) Half of the arena has been used: after each minor collection
+       [young_trigger] is the midpoint of the arena. When it is crossed,
+       [caml_poll_gc_work] (domain.c) advances [caml_major_slice_epoch],
+       which makes every domain run a major slice, and lowers
+       [young_trigger] to [young_start].
+   (3) A statmemprof sample is due: the allocation that moves
+       [young_ptr] below [memprof_young_trigger] is sampled (memprof.c).
+   (4) An asynchronous request: [young_limit == UINTNAT_MAX] makes the
+       next allocation or poll fail whatever [young_ptr] is. Used for
+       stop-the-world requests from other domains, signals, GC requests
+       ([caml_request_minor_gc], [caml_request_major_slice]), and
+       delayable actions noticed on return from C ([action_pending]).
+
+   [caml_reset_young_limit] (domain.c) sets [young_limit] to the larger
+   of [young_trigger] and [memprof_young_trigger] (the minor heap is
+   filled downwards, so the larger address is reached first). It uses
+   an atomic exchange, then re-checks the non-delayable requests (STW
+   interrupt, requested minor collection or major slice, new major
+   slice epoch) and stores UINTNAT_MAX again if one is pending; it also
+   sets [action_pending] so that delayable actions (signal handlers,
+   finalisers, memprof callbacks) get looked at. A concurrent interrupt is
+   therefore never lost: the interrupter publishes its request before
+   its release store of UINTNAT_MAX, and if the exchange overwrites
+   that store it also synchronises with it, so the re-check sees the
+   request. A domain that finds [young_ptr < young_limit] issues an
+   acquire fence before acting on it ([caml_check_gc_interrupt] in
+   domain.h, [caml_garbage_collection] in signals_nat.c).
+
+   The slow path works out which case applies. [caml_poll_gc_work]
+   treats a trigger as crossed as soon as a block of [Max_young_wosize]
+   words would no longer fit above it, and empties the minor heap only
+   when the trigger at [young_start] is crossed in this sense or a minor
+   collection has been requested. Cases (2), (3) and (4) therefore cause
+   a minor collection only if they arrive when fewer than
+   [Whsize_wosize(Max_young_wosize)] words are left in the arena.
+*/
+
 DOMAIN_STATE(value*, young_ptr)
 /* Minor heap pointer */
 
@@ -36,6 +87,7 @@ DOMAIN_STATE(value*, young_end)
 
 DOMAIN_STATE(value*, young_trigger)
 /* Input for setting the young_limit */
+/* See Note [Allocation triggers and young_limit]. */
 
 DOMAIN_STATE(struct stack_info*, current_stack)
 /* Current stack */

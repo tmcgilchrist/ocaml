@@ -286,6 +286,7 @@ CAMLexport value caml_alloc_some(value v)
   CAMLreturn(some);
 }
 
+/* See Note [Pools and free runs] in shared_heap.c. */
 CAMLprim value caml_atomic_make_contended(value v)
 {
   CAMLparam1(v);

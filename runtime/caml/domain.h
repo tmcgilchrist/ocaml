@@ -140,6 +140,7 @@ int caml_domain_terminating(caml_domain_state *);
 int caml_domain_is_terminating(void);
 void caml_domain_terminate(bool last);
 
+/* See Note [Stop-the-world sections] in domain.c. */
 int caml_try_run_on_all_domains_with_spin_work(
   int sync,
   void (*handler)(caml_domain_state*, void*, int, caml_domain_state**),

@@ -55,6 +55,7 @@ struct final_todo {
   It is the finalising set.
 */
 
+/* See Note [Finalisers and GC phases] in finalise.c */
 struct caml_final_info {
   struct finalisable first;
   uintnat updated_first;

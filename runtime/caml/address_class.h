@@ -51,6 +51,7 @@ CAMLextern uintnat caml_minor_heaps_start;
 CAMLextern uintnat caml_minor_heaps_end;
 
 /* Is_young(val) is true iff val is in the reserved area for minor heaps */
+/* See Note [Pointers between minor heaps] in minor_gc.c. */
 
 #define Is_young(val) \
   (CAMLassert (Is_block (val)), \

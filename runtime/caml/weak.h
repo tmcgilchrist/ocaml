@@ -32,6 +32,69 @@ extern value caml_ephe_none, caml_ephe_locked;
 
 #ifdef CAML_INTERNALS
 
+/* Note [Ephemeron marking rounds]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   An ephemeron keeps its data alive only if the ephemeron and all its
+   keys are alive. Ephemerons have Abstract_tag, so ordinary marking never
+   looks inside them; their data is marked only by ephe_mark (major_gc.c).
+   Marking one ephemeron's data can mark the keys of other ephemerons,
+   possibly owned by other domains, so one pass is not enough: the major
+   GC repeats ephemeron marking in global *rounds* until nothing changes.
+   The code calls a round an ephemeron "cycle".
+
+   Each domain owns the ephemerons it created or adopted, on the two lists
+   below. At the start of marking, prepare_for_ephe_marking moves [live] to
+   [todo]. In a major slice, ephe_mark walks [todo]: an ephemeron that is
+   marked and whose keys are all marked (or immediate or none) has its
+   data darkened and moves to [live]; the others stay on [todo] for
+   the next round. [cursor] lets a walk resume in a later slice within the
+   same round, and [cycle] records the last round this domain completed.
+
+   The global state is ephe_cycle_info in major_gc.c:
+   - ephe_cycle: the current round number, starting at 1;
+   - num_domains_todo: domains whose [todo] list is not empty. A domain
+     whose list becomes empty leaves for the rest of the cycle
+     (ephe_todo_list_emptied, which also starts a new round);
+   - num_domains_done: domains that walked their whole [todo] list in the
+     current round and ended with an empty mark stack
+     (record_ephe_marking_done).
+
+   A new round starts (ephe_next_cycle) whenever a domain empties its mark
+   stack, in mark() (major_gc.c), even if other domains are still marking;
+   such a round judges keys with incomplete marking, and is followed by
+   another one when those domains finish. The domain advances the round
+   before it decrements num_domains_to_mark, so no domain can see all
+   marking done while the round is stale. Any darkening, including by the
+   mutator, reopens marking (caml_darken), and so forces another round once
+   it finishes.
+
+   Ephemeron marking is therefore finished when num_domains_to_mark is 0
+   and num_domains_done == num_domains_todo: every domain with undecided
+   ephemerons has examined all of them since the last marking work ended.
+   The phase-change predicates in major_gc.c check this inside a barrier.
+   A new round needs new marking work, which marks at least one block, or a
+   [todo] list that becomes empty, and the heap is finite, so the process
+   terminates.
+
+   (W1) ephe_mark darkens a data value but does not mark what it reaches:
+   that is left on the mark stack. An ephemeron whose keys are reached only
+   through that data succeeds in a later round, after the mark stack has
+   been emptied.
+
+   (W2) Ephemeron marking continues in Phase_mark_final, since darkening
+   Gc.finalise values may reach keys (see Note [Finalisers and GC phases]
+   in finalise.c).
+
+   (W3) A terminating domain cannot take part in later rounds. If marking
+   is in progress it forces all its [todo] ephemerons and their data alive
+   for this cycle (EPHE_MARK_FORCE_ALIVE) and orphans its lists; dead keys
+   are still erased when the ephemerons are cleaned.
+
+   (W4) Ephemerons on [live] are not revisited in this cycle. A mutator
+   write into one must not make its data depend on an unmarked value; see
+   Note [Ephemerons and the mutator] in weak.c.
+*/
+
 struct caml_ephe_info {
   value todo;
   /* These are ephemerons which need to be marked and swept in the current

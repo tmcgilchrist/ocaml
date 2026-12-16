@@ -47,6 +47,61 @@ static void alloc_todo (caml_domain_state* d, int size)
   }
 }
 
+/* Note [Finalisers and GC phases]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   Each domain has a struct caml_final_info with two finalisable sets,
+   [first] for Gc.finalise and [last] for Gc.finalise_last, and a
+   finalising set (todo_head .. todo_tail) of finalisers ready to run.
+   Finaliser functions are strong roots (caml_final_do_roots). Finalised
+   values are not roots when marking starts (do_val is 0), so a value's
+   own reachability decides when its finaliser is due.
+
+   Gc.finalise: in Phase_mark_final, which starts only once marking and
+   ephemeron marking have reached a fixpoint, caml_final_update_first
+   moves every UNMARKED value of [first] to the finalising set and darkens
+   it, because the finaliser will receive it. This can mark more objects,
+   so marking and ephemeron rounds resume; the phase ends when every
+   domain has done its update (num_domains_to_final_update_first reaches
+   0) and marking is finished again. The value and everything it reaches
+   survive this cycle.
+
+   Gc.finalise_last: in Phase_sweep_ephe, when nothing more can be
+   marked, caml_final_update_last moves every UNMARKED value of [last] to
+   the finalising set, replacing the value by (). The value is never
+   resurrected, and ephemerons that refer to it are, or appear to be,
+   cleaned before the finaliser can run (see
+   Note [Ephemerons and the mutator] in weak.c). The cycle cannot end
+   before every domain has done this update
+   (num_domains_to_final_update_last).
+
+   Minor GC: values registered since the last minor GC are in [old,
+   young). For [first], caml_final_do_young_roots promotes both function
+   and value unconditionally, so a young Gc.finalise value survives its
+   first minor GC; this avoids having to decide its liveness. For [last]
+   only the function is promoted. After the minor GC's final barrier,
+   when promotion is complete, generic_final_minor_update queues the
+   finalisers of values that were not promoted and forwards the others;
+   caml_final_empty_young then sets old = young.
+
+   Finalisers run from caml_do_pending_actions_res on the domain that owns
+   the caml_final_info, never inside the GC, and not re-entrantly
+   (running_finalisation_function; Gc.finalise_release clears it).
+
+   (W1) generic_final_update looks only at [0, old). Values registered
+   since the last minor GC are treated as live in this update.
+
+   (W2) Lazy and Forward blocks are refused at registration: a Forward
+   block may be short-circuited by the minor GC, so its identity is not
+   stable.
+
+   (W3) A terminating domain orphans its caml_final_info, which another
+   domain adopts (caml_orphan_finalisers and adopt_orphaned_work in
+   major_gc.c). This happens only in Phase_sweep_main or
+   Phase_sweep_and_mark_main, before any update of this cycle, and
+   num_domains_orphaning_finalisers keeps the GC from entering
+   Phase_mark_final during the handover.
+*/
+
 /* Find white finalisable values, move them to the finalising set, and
    darken them (if darken_value is true). */
 static void generic_final_update
@@ -180,6 +235,7 @@ caml_result caml_final_do_calls_res(void)
 #define Call_action(f,d,x) (*(f)) ((d), (x), &(x))
 
 /* Called my major_gc for marking roots */
+/* See Note [Finalisers and GC phases]. */
 void caml_final_do_roots
   (scanning_action act, scanning_action_flags fflags, void* fdata,
    caml_domain_state* d, int do_val)
@@ -231,6 +287,7 @@ void caml_final_do_young_roots
   }
 }
 
+/* See Note [Promotion protocol] in minor_gc.c. */
 static void generic_final_minor_update
   (caml_domain_state* d, struct finalisable * final)
 {
@@ -356,6 +413,7 @@ static void generic_final_register (struct finalisable *final, value f, value v)
 {
   uintnat new_size;
 
+  /* See (W2) in Note [Finalisers and GC phases] */
   if (!Is_block(v) || Tag_val(v) == Lazy_tag
 #ifdef FLAT_FLOAT_ARRAY
       || Tag_val(v) == Double_tag

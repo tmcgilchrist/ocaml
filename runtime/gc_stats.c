@@ -91,6 +91,7 @@ void caml_accum_orphan_alloc_stats(struct alloc_stats *acc)
   caml_plat_unlock(&orphan_lock);
 }
 
+/* See Note [Domain termination] in domain.c. */
 void caml_orphan_alloc_stats(caml_domain_state *domain) {
   struct alloc_stats alloc_stats;
 
@@ -128,6 +129,7 @@ void caml_free_gc_stats(void)
 }
 
 /* Update the sampled stats for the given domain during a STW section. */
+/* See Note [Domain termination] in domain.c. */
 void caml_collect_gc_stats_sample_stw(caml_domain_state* domain)
 {
   struct gc_stats* stats = &sampled_gc_stats[domain->id];

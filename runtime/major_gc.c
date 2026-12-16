@@ -41,6 +41,80 @@
 #include "caml/startup_aux.h"
 #include "caml/weak.h"
 
+/* Note [Major GC overview]
+   ~~~~~~~~~~~~~~~~~~~~~~~~
+   The major heap is collected by a mostly-concurrent, non-moving,
+   incremental mark-and-sweep collector. The design is the one described in
+   "Retrofitting Parallelism onto OCaml" (ICFP 2020), whose colour scheme
+   comes from the VCGC collector. The GC design document (chapter "The
+   major collector") gives a longer account, including how the code has
+   moved on from the paper.
+
+   - Each domain does GC work in slices, between runs of its own mutator.
+     Slices need no synchronisation with other domains. Stop-the-world (STW)
+     sections are used only to start marking (inside a minor collection), to
+     change phase, and to end the cycle.
+   - A block is UNMARKED, MARKED or GARBAGE (or NOT_MARKABLE). Marking turns
+     UNMARKED into MARKED; sweeping turns GARBAGE into free space. The two
+     sets are disjoint, so marking and sweeping overlap without locking, and
+     at the end of a cycle the colours are relabelled in O(1). Marking is
+     idempotent: two domains may mark the same block. Sweeping is disjoint:
+     each domain sweeps only its own pools.
+   - Marking is snapshot-at-the-beginning. Roots are darkened when marking
+     starts, with every minor heap empty; the deletion barrier in caml_modify
+     darkens overwritten values; blocks allocated after marking has started
+     are MARKED. The marking work of a cycle is therefore bounded, which is
+     what makes termination detection possible.
+   - There is no grey colour: the grey set is the union of the domains' mark
+     stacks.
+   - A cycle starts sweep-only, and marking starts later, so that blocks that
+     die early in the cycle are collected at its end.
+   - The amount of work each slice does comes from global pacing counters.
+
+   The Notes on the memory manager:
+
+   Domains and stop-the-world sections
+   - Note [Stop-the-world sections] (domain.c)
+   - Note [Backup threads] (domain.c)
+   - Note [Domain termination] (domain.c)
+   - Note [minor heap layout] (domain.c)
+   Allocation, polling, write barrier and memory model
+   - Note [Allocation triggers and young_limit] (caml/domain_state.tbl)
+   - Note [Polling and safepoints] (asmcomp/polling.ml)
+   - Note [Write barrier] (memory.c)
+   - Note [MM] (memory.c): enforcing the memory model
+   - Note [MMMOC] (memory.c): mixing the OCaml and C memory models
+   Minor collection
+   - Note [Minor GC overview] (minor_gc.c)
+   - Note [Promotion protocol] (minor_gc.c)
+   - Note [Pointers between minor heaps] (minor_gc.c)
+   Major heap
+   - Note [Pools and free runs] (shared_heap.c)
+   - Note [Pool lists and sweeping] (shared_heap.c)
+   - Note [Orphaned pools] (shared_heap.c)
+   - Note [Compaction] (shared_heap.c)
+   Major collection
+   - Note [Colours and colour rotation] (major_gc.c)
+   - Note [Major GC phases and mark delay] (caml/major_gc.h)
+   - Note [Termination detection] (major_gc.c)
+   - Note [Major GC pacing] (major_gc.c)
+   - Note [Mark stack] (major_gc.c)
+   - Note [Marking lazy values] (major_gc.c)
+   - Note [Roots at the start of marking] (major_gc.c)
+   - Note [Ending a major cycle] (major_gc.c)
+   - Note [Orphaned work never outlives a cycle] (major_gc.c)
+   - Note [Why Gc.full_major runs three cycles] (gc_ctrl.c)
+   Fibers, ephemerons, finalisers and statmemprof
+   - Note [Continuation marking] (fiber.c)
+   - Note [Fiber stack lifetime] (fiber.c)
+   - Note [Generational stack scanning] (caml/stack.h)
+   - Note [Ephemeron marking rounds] (caml/weak.h)
+   - Note [Ephemerons and the mutator] (weak.c)
+   - Note [Ephemerons at minor GC] (weak.c)
+   - Note [Finalisers and GC phases] (finalise.c)
+   - Note [Memprof tracked blocks are weak] (memprof.c)
+*/
+
 /* Default speed setting for the major GC. */
 _Atomic uintnat caml_percent_free = Percent_free_def;
 _Atomic uintnat caml_small_heap_limit = Small_heap_limit_def;
@@ -52,6 +126,78 @@ atomic_uintnat caml_mark_stack_prune_factor = 32;
 /* This variable is only written with the world stopped, so it need not be
    atomic */
 uintnat caml_major_cycles_completed = 0;
+
+/* Note [Termination detection]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   Each phase ends when a conjunction of global counters reaches its target
+   (is_complete_phase_* below):
+
+     counter                              initialised             target
+     num_domains_to_sweep                 #domains, cycle start   0
+     num_domains_to_mark                  #domains, cycle start   0
+     ephe_cycle_info.num_domains_done     0, each new round       num_todo
+     num_domains_to_final_update_first    #domains, cycle start   0
+     num_domains_to_final_update_last     #domains, cycle start   0
+     num_domains_to_ephe_sweep            #domains, sweep_ephe    0
+     num_domains_orphaning_finalisers     0                       0
+     orphaned ephemerons and finalisers   -                       none
+
+   (num_todo is ephe_cycle_info.num_domains_todo.) The counters count
+   domains, not objects. A domain decrements a counter once, when its own
+   share of the work is done, and remembers that in a per-domain flag
+   (sweeping_done, marking_done, final_info->updated_first, ...).
+
+   num_domains_to_sweep and num_domains_to_ephe_sweep only decrease. The
+   others can go back up:
+   - caml_darken increments num_domains_to_mark, and clears marking_done,
+     when a domain that had finished marking darkens an UNMARKED block. This
+     happens through the write barrier (caml_modify, caml_array_fill),
+     ephemeron reads and blits (weak.c), ephemeron data marking (ephe_mark),
+     Gc.finalise values found in Phase_mark_final (finalise.c), and the
+     stack scan of a continuation (caml_darken_cont).
+   - caml_init_major_gc increments num_domains_to_mark for a domain created
+     in Phase_sweep_main, and both final-update counters for every new
+     domain.
+   - adopt_orphaned_work re-increments the final-update counters of an
+     adopter that had already done its updates.
+   Within Phase_sweep_and_mark_main num_domains_to_mark goes up and down
+   freely, and even after it has reached 0 an ephemeron key or a Gc.finalise
+   value can be resurrected and raise it again.
+
+   So a domain that sees a complete phase outside a STW section has only a
+   hint. To change phase within a cycle it requests a STW section
+   (stw_try_complete_gc_phase); there, the last domain to reach a barrier
+   re-evaluates the predicates while all other domains are stopped at the
+   barrier, so no new work can appear, and every domain acts on that one
+   verdict. Without the re-check, work revived between the slice and the
+   STW section would be lost and live blocks freed. Without the barrier,
+   domains could reach different verdicts. The end of the cycle is the
+   exception: stw_cycle_all_domains acts on the verdict of the domain that
+   requested it and re-evaluates nothing (see Note [Ending a major cycle]).
+
+   (W1) In mark(), a domain that has emptied its mark stack starts a new
+        ephemeron round before it decrements num_domains_to_mark. In the
+        other order, another domain could see "all marked, all domains done
+        with the round" for a round that started before this domain's last
+        marking, and end the phase too early. See Note [Ephemeron marking
+        rounds] in weak.h.
+   (W2) stw_try_complete_gc_phase makes at most one transition (if / else
+        if), so going from Phase_sweep_and_mark_main to Phase_sweep_ephe
+        takes two STW sections.
+   (W3) num_domains_to_mark means nothing before marking starts: in
+        Phase_sweep_main nobody marks, so nobody decrements it.
+   (W4) is_complete_phase_sweep_ephe does not test num_domains_to_mark.
+        Once marking is over, ephemeron accessors clear dead keys before
+        reading them, so the mutator cannot reach, and darken, an UNMARKED
+        block (see Note [Ephemerons and the mutator] in weak.c). The end of
+        the cycle asserts that num_domains_to_mark is still 0.
+
+   The paper (Fig. 3 and Fig. 7) has one counter of domains to mark, one
+   synchronisation per cycle, and re-checks the condition in a barrier only
+   for MARK -> SWEEP_EPHE. The code adds a sweep counter, more phases and
+   counters, and the barrier re-check for both transitions within a cycle,
+   but not for the end of the cycle.
+*/
 
 /* [num_domains_to_sweep] records the number of domains to sweep in the current
    major cycle. The number is set to the [num_domains_in_stw] at the start of
@@ -120,6 +266,7 @@ gc_phase_t caml_gc_phase;
 /* The caml_gc_phase global is only ever updated at the end of the STW
    section, by the last domain leaving a barrier. This means that no
    synchronization is required on most accesses.
+   See Note [Major GC phases and mark delay] in major_gc.h.
 
    We know of two situations in the runtime that could run in parallel
    with a phase update, and cannot safely access the gc phase:
@@ -380,6 +527,7 @@ static void prepare_for_ephe_sweeping(caml_domain_state *domain_state)
 #define EPHE_MARK_DEFAULT 0
 #define EPHE_MARK_FORCE_ALIVE 1
 
+/* See Note [Ephemeron marking rounds] in weak.h. */
 static intnat ephe_mark (intnat budget, uintnat for_cycle,
                          /* Forces ephemerons and their data to be alive */
                          int force_alive)
@@ -427,6 +575,7 @@ static intnat ephe_mark (intnat budget, uintnat for_cycle,
                 Tag_val(f) == Forcing_tag || Tag_val(f) == Double_tag) {
               /* Do not short-circuit the pointer */
             } else {
+              /* See Note [Ephemerons at minor GC] in weak.c. */
               Field(v, i) = key = f;
               goto ephemeron_again;
             }
@@ -507,6 +656,63 @@ static intnat ephe_sweep (caml_domain_state* domain_state, intnat budget)
 /*******************************************************************************
  * Orphaning and adoption
  ******************************************************************************/
+
+/* Note [Orphaned work never outlives a cycle]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A terminating domain (caml_domain_terminate in domain.c) finishes its
+   sweeping and marking and then hands over what it still owns:
+   - its ephemerons, via caml_orphan_ephemerons, to
+     orph_structs.ephe_list_live;
+   - its finalisers (final_info), via caml_orphan_finalisers, to
+     orph_structs.final_info;
+   - its pools and large blocks, via caml_orphan_shared_heap (shared_heap.c).
+   Running domains adopt the first two in adopt_orphaned_work, in every
+   non-opportunistic slice once marking has started, and when marking starts
+   (caml_mark_roots_stw). Orphaned pools are adopted at the end of a cycle
+   (caml_cycle_heap) or by the allocator; see Note [Orphaned pools] in
+   shared_heap.c.
+
+   Orphaned ephemerons and finalisers are normally adopted in the cycle in
+   which they were orphaned: every completion predicate
+   (is_complete_phase_*) requires no_orphaned_work(), so no phase can end
+   while orphans are waiting. This is not an invariant, however. The end of
+   the cycle does not re-check its predicate inside the STW section (see
+   Note [Ending a major cycle]), so ephemerons orphaned after a domain has
+   decided to end the cycle can still be waiting when the colours rotate.
+   caml_mark_roots_stw therefore adopts all orphaned work, in its barrier,
+   when the next marking starts: these orphans may hold roots, and they must
+   be on some domain's lists before marking does anything (see Note
+   [invariants on orphaned ephmerons] in caml_mark_roots_stw).
+
+   Why this works:
+   - Ephemerons are orphaned in a state that needs no further ephemeron work
+     in this cycle. During ephemeron marking, caml_orphan_ephemerons forces
+     every todo ephemeron and its data alive (EPHE_MARK_FORCE_ALIVE), so the
+     orphans take no part in ephemeron rounds; in Phase_sweep_ephe it sweeps
+     them completely. Either way every orphaned ephemeron is MARKED in the
+     cycle in which it was orphaned, and UNMARKED once the colours have
+     rotated. adopt_orphaned_work checks the expected colour in debug builds:
+     MARKED in a slice, UNMARKED in caml_mark_roots_stw.
+   - Finalisers are orphaned only in Phase_sweep_main or
+     Phase_sweep_and_mark_main (caml_orphan_finalisers ends the current cycle
+     first if necessary), before any finalise-first or finalise-last update
+     of this cycle. num_domains_orphaning_finalisers is non-zero while a
+     domain is orphaning, and Phase_sweep_and_mark_main cannot end while it
+     is, so the adopter examines the finalisable values in Phase_mark_final
+     like its own. The orphaning domain decrements the final-update counters
+     it has not yet decremented. An adopter that has already done its
+     updates (a terminating domain adopting back) re-increments them and
+     clears its updated flags.
+
+   (W1) A terminating domain does not adopt in its slices. The adoption in
+        caml_mark_roots_stw is done by whichever domain is last in the
+        barrier.
+   (W2) Orphaning can create marking work (ephemerons and data forced
+        alive), so caml_domain_terminate loops until both its marking and its
+        sweeping are done.
+   (W3) no_orphaned_work() reads the lists with acquire loads and no lock;
+        changes to the lists take orphaned_lock.
+*/
 
 /* These are biased data structures left over from terminating domains.
 
@@ -741,6 +947,73 @@ static void adopt_orphaned_work (int expected_status)
  * Pacing
  ******************************************************************************/
 
+/* Note [Major GC pacing]
+   ~~~~~~~~~~~~~~~~~~~~~~
+   The major GC must finish each cycle before the heap grows beyond the
+   overhead allowed by caml_percent_free ("o", space_overhead, default 120).
+   Pacing turns allocation into an amount of GC work, and makes the domains
+   do that work in slices. Work is counted in work units, which are roughly
+   words: a field scanned or a header marked, a word of a block that is not
+   scanned, a word of a block that survives sweeping.
+
+   Two global counters, alloc_counter and work_counter, wrap around and are
+   compared with diffmod. At the start of every slice,
+   update_major_slice_work converts this domain's allocation since its
+   previous slice into work and adds it to alloc_counter. It also adds the
+   work done outside slices (darkening by the write barrier, sweeping by the
+   allocator) to work_counter. Each chunk of work done in a slice is added to
+   work_counter by commit_major_slice_work. alloc_counter - work_counter is
+   how far the GC is behind.
+
+   The conversion, derived in update_major_slice_work, with H the heap
+   words of the calling domain:
+     free memory at cycle start   FM = H * o / (100 + o)
+     garbage made per cycle       G  = 2/3 * FM   (steady state)
+     work per cycle               TW = H + H * 100 / (100 + o)
+                                       (sweep the heap, mark the live part)
+     work per word allocated      TW / G = 3 * (200 + o) / (2 * o)
+   H cancels out: at the default o = 120, each word allocated adds 4 units.
+   Dependent memory (caml_alloc_dependent_memory) adds
+   dependent_allocated / dependent_size * TW * (100 + o) / o, and custom
+   block resources (caml_adjust_gc_speed) add extra_heap_resources * TW, that
+   is, one cycle's work when the resources reach their limit. The largest of
+   the three is added. Words allocated inside Gc.ramp_up are counted as
+   suspended and are charged only when Gc.ramp_down resumes them.
+
+   An automatically triggered slice (and Gc.major_slice 0) sets
+   slice_target = alloc_counter and works until work_counter reaches it.
+   Because both counters are global, work done by any domain shortens every
+   domain's slice, and domains that allocate little do work on behalf of
+   those that allocate a lot (#11903). A slice with an explicit size
+   (Gc.major_slice n, opportunistic slices, forced cycles) gets a budget of
+   that size instead. get_major_slice_work hands out work in chunks of at
+   most Chunk_size units; in an interruptible slice it returns 0 as soon as
+   an interrupt is pending.
+
+   (W1) Catch-up: if alloc_counter is more than 2 * TW ahead, work_counter
+        is advanced so that the lag becomes TW. This band-aid, for pacing
+        problems revealed by mark delay (#13580), forgives debt; it never
+        adds work.
+   (W2) Idle: a domain that has finished sweeping before marking starts
+        commits nominal work, consuming slice budget but doing nothing, until
+        work_counter reaches work_counter_min_before_mark, which is set to
+        caml_small_heap_limit units past work_counter at the start of the
+        cycle. A slice commits at most alloc_counter - work_counter units
+        of nominal work, so on a small heap marking waits until enough has
+        been allocated. See Note [Major GC phases and mark delay] in
+        major_gc.h.
+   (W3) After a synchronous collection (Gc.major, Gc.full_major,
+        Gc.compact), caml_reset_major_pacing sets both counters to the larger
+        of the two, so that debt from before the collection is not paid twice
+        (#13736), and recomputes work_counter_min_before_mark.
+   (W4) H is this domain's own heap, not the whole heap. It cancels out of the
+        allocation term, but not out of TW in the dependent and custom terms
+        and in the catch-up threshold.
+   (W5) pool_sweep (shared_heap.c) charges only for blocks that survive, and
+        nothing for garbage and free slots, whereas TW assumes that sweeping
+        costs H.
+*/
+
 /* These two counters keep track of how much work the GC is supposed to
    do in order to keep up with allocation. Both are in GC work units.
    `alloc_counter` increases when we allocate: the number of words allocated
@@ -891,6 +1164,8 @@ update_major_slice_work(intnat howmuch,
   dom_st->extra_heap_resources = 0.0;
 
   /*
+     See Note [Major GC pacing].
+
      Free memory at the start of the GC cycle (garbage + free list) (assumed):
                  FM = heap_words * caml_percent_free
                       / (100 + caml_percent_free)
@@ -1103,7 +1378,9 @@ static void commit_major_slice_work(intnat words_done) {
    that can be in a pool, see POOL_WSIZE */
 #define MARK_STACK_INIT_SIZE (1 << 12)
 
-/* The mark stack consists of two parts:
+/* Note [Mark stack]
+   ~~~~~~~~~~~~~~~~~
+   The mark stack consists of two parts:
    1. the stack - a dynamic array of spans of fields that need to be marked, and
    2. the compressed stack - a bitset of fields that need to be marked.
 
@@ -1116,6 +1393,57 @@ static void commit_major_slice_work(intnat words_done) {
    When the stack is empty, the compressed stack is processed.
    The compressed stack iterator marks the point up to which
    compressed stack entries have already been processed.
+
+   There is no grey colour. A block is grey when it is MARKED and some of
+   its fields have still to be scanned; those fields are recorded on the
+   mark stack of the domain that marked it. Each domain has its own mark
+   stack (Caml_state->mark_stack) and only that domain uses it, so it needs
+   no synchronisation. Domains do not share or steal marking work. Two
+   domains may both reach and mark the same block: marking is idempotent,
+   so both write the same header and scan the same fields, and the only
+   cost is the duplicated scan.
+
+   An entry of the stack proper is a range [start, end) of field addresses
+   within one block; the compressed stack is a set of single field
+   addresses, held as a bitset in an addrmap keyed by BITS_PER_WORD-aligned
+   chunks of words.
+
+   Entries name field addresses, not values: a field is read when its entry
+   is processed, possibly long after the push. This is sound because of the
+   deletion barrier. If the mutator overwrites a field after its block was
+   marked, caml_modify darkens the old value; the new value is either MARKED
+   (allocated after marking started) or reachable from the snapshot by
+   another path, which the barrier protects in the same way. So a partly
+   scanned range can be pushed back and resumed later (do_some_marking), and
+   a range can be broken up into single addresses (compression).
+
+   When the stack is full, realloc_mark_stack compares its size, not
+   counting "large" entries (more than BITS_PER_WORD fields), with
+   1/caml_mark_stack_prune_factor (default 32; 0 turns compression off) of
+   this domain's heap size. Below that bound the stack grows: the part
+   holding small entries doubles, and room is kept for the large ones. Above
+   the bound, or if the allocation fails, mark_stack_prune moves the small
+   entries into the compressed stack, one bit per field, and keeps the large
+   ones, which are smaller as ranges. The stack is not grown after
+   compression, which must therefore free at least one slot
+   (mark_stack_prune asserts it). The compressed stack is processed
+   in mark(), one chunk at a time, when the stack proper is empty; the
+   iterator is advanced before the chunk's fields are darkened, because
+   darkening may push, compress, and rebuild the addrmap.
+
+   (W1) The bound is relative to this domain's heap, but a domain marks blocks
+        in every domain's heap. Large entries do not count towards the bound
+        (#11284). A domain with a small heap that marks many large blocks
+        from other heaps can still fill its stack with large entries, which
+        compression cannot remove.
+   (W2) mark_stack_push_block skips leading fields that hold no markable
+        value, looking at no more than the first 8, and pushes nothing if
+        that reaches the end of the block, as for [Some 42]. The fields
+        skipped are counted as work done. A closure is scanned from the
+        start of its environment, skipping its code pointers.
+   (W3) do_some_marking does not push children directly: a 256-entry
+        prefetch buffer sits between scanning and marking, so that a child's
+        header is in cache by the time it is examined.
 */
 
 typedef struct {
@@ -1372,6 +1700,40 @@ static void shrink_mark_stack (void)
 
 void caml_darken_cont(value cont);
 
+/* Note [Marking lazy values]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A block's tag and colour share its header word. Forcing a lazy value
+   changes its tag while other domains may be marking it: Lazy_tag becomes
+   Forcing_tag, which becomes Forward_tag on success or Lazy_tag again on an
+   exception (camlinternalLazy.ml). Each change is a CAS on the header, in a
+   retry loop, in obj_update_tag (obj.c); only a domain running alone uses
+   a plain store.
+
+   If a marker wrote the colour with a plain store of a header it had read
+   earlier, it could write back the old tag and undo a concurrent change.
+   A lost Lazy -> Forcing change would leave a Lazy block whose closure has
+   already been replaced by (), which a second force would call; a lost
+   Forcing -> Forward change would make every later force raise
+   Lazy.Undefined. So for Lazy_tag and Forcing_tag headers mark_slice_darken
+   and do_some_marking (which duplicate the same marking code) use a CAS,
+   and if it fails, re-read the header and retry with the new tag. The
+   mutator's CAS, likewise, fails and retries if only the colour has
+   changed. Neither update can be lost.
+
+   For other tags no mutator writes the header of a block in the major heap,
+   and markers racing on the same block write the same value, so a relaxed
+   store is enough.
+
+   caml_darken, used by the write barrier and for roots, does not use the
+   CAS: it writes the MARKED header with a relaxed store whatever the tag,
+   so it does not have this protection against a concurrent tag change.
+
+   Marking never short-circuits Forward_tag blocks, as OCaml 4 did; only the
+   minor GC (on young blocks, with the world stopped) and the ephemeron code,
+   for keys (ephe_mark, caml_ephe_clean in weak.c), do. In marking it would
+   be a write into a shared block, concurrent with the mutator.
+*/
+
 static void mark_slice_darken(struct mark_stack* stk, value child,
                               intnat* work)
 {
@@ -1399,6 +1761,7 @@ static void mark_slice_darken(struct mark_stack* stk, value child,
         *work -= Wosize_hd(chd);
       } else {
     again:
+        /* See Note [Marking lazy values]. */
         if (Tag_hd(chd) == Lazy_tag || Tag_hd(chd) == Forcing_tag){
           if(!atomic_compare_exchange_strong(Hp_atomic_val(child), &chd,
                 With_status_hd(chd, caml_global_heap_state.MARKED))){
@@ -1464,6 +1827,7 @@ Caml_noinline static intnat do_some_marking(struct mark_stack* stk,
       }
 
 again:
+      /* See Note [Marking lazy values]. */
       if (Tag_hd(hd) == Lazy_tag || Tag_hd(hd) == Forcing_tag) {
         if (!atomic_compare_exchange_strong(Hp_atomic_val(block), &hd,
               With_status_hd(hd, caml_global_heap_state.MARKED))) {
@@ -1574,6 +1938,7 @@ static intnat mark(intnat budget) {
           }
         }
       } else {
+        /* See (W1) in Note [Termination detection]. */
         ephe_next_cycle ();
         domain_state->marking_done = 1;
         (void)caml_atomic_counter_decr(&num_domains_to_mark);
@@ -1585,6 +1950,7 @@ static intnat mark(intnat budget) {
 
 static scanning_action_flags darken_scanning_flags = 0;
 
+/* See Note [Continuation marking] in fiber.c. */
 void caml_darken_cont(value cont)
 {
   CAMLassert(Is_block(cont));
@@ -1629,6 +1995,7 @@ void caml_darken(void* state, value v, volatile value* ignored) {
   if (Has_status_hd(hd, caml_global_heap_state.UNMARKED)) {
     caml_domain_state* domain_state = (caml_domain_state*)state;
     if (domain_state->marking_done) {
+      /* See Note [Termination detection]. */
       (void)caml_atomic_counter_incr(&num_domains_to_mark);
       domain_state->marking_done = 0;
     }
@@ -1653,6 +2020,7 @@ void caml_darken(void* state, value v, volatile value* ignored) {
  ******************************************************************************/
 
 /* True when some domain wants to enter Phase_sweep_and_mark_main */
+/* See Note [Major GC phases and mark delay] in major_gc.h. */
 atomic_uintnat caml_gc_mark_phase_requested;
 
 static void request_mark_phase (void)
@@ -1661,6 +2029,58 @@ static void request_mark_phase (void)
       atomic_load_relaxed(&caml_gc_mark_phase_requested) == 0)
     atomic_store_release(&caml_gc_mark_phase_requested, 1);
 }
+
+/* Note [Roots at the start of marking]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   Marking starts inside a STW minor collection, after promotion, when every
+   minor heap is empty (see Note [Major GC phases and mark delay] in
+   major_gc.h). The major GC never traces young blocks (caml_darken ignores
+   them), so the snapshot must be taken when there are none: the roots and
+   the major heap then account for everything reachable.
+
+   caml_mark_roots_stw does, on every domain:
+   1. In a barrier, the last domain sets Phase_sweep_and_mark_main (from now
+      on, allocation is MARKED and the darkening sites are active), resets
+      global_roots_status, and adopts orphaned ephemerons and finalisers
+      (adopt_orphaned_work), which may hold roots (see Note [Orphaned work
+      never outlives a cycle]).
+   2. prepare_for_ephe_marking moves the domain's live ephemerons to its todo
+      list.
+   3. The first domain to CAS global_roots_status from WAITING to MARKING
+      darkens the global roots (caml_scan_global_roots): roots registered
+      with caml_register_*global_root and, in native code, the static data of
+      the program's modules.
+   4. Each domain darkens its own local roots (caml_do_roots: C local roots,
+      the current stack and saved registers, the systhreads hook, finaliser
+      functions and pending finalisation items) and its statmemprof roots.
+   5. Each domain waits, doing opportunistic slices, until global_roots_status
+      is MARKED.
+   Darkening a root marks the block and pushes its fields on the mark stack;
+   the rest is ordinary incremental marking.
+
+   Roots must be scanned before their owners resume, because no root is
+   protected by the deletion barrier. A stack slot, register or C local can
+   be overwritten at will, and so can a registered global root
+   (caml_modify_generational_global_root does not darken the old value). If
+   a root's old value was not darkened first, a block in the snapshot could
+   be moved into an already-scanned place and never be marked. Local roots
+   are changed only by their own domain, so each domain may leave as soon as
+   it has scanned its own (step 4). Global roots can be changed by any
+   domain, so no domain leaves until they have all been darkened (step 5).
+   Global roots are therefore not marked incrementally, unlike in the paper.
+
+   Other fibers' stacks are not roots. A suspended fiber is reachable only
+   through its continuation, a heap block (Cont_tag) whose stack is scanned
+   when the block is marked, and a continuation is darkened before it is
+   resumed. See Note [Continuation marking] in fiber.c.
+
+   (W1) Values registered with Gc.finalise or Gc.finalise_last are not
+        roots (caml_do_roots is called with do_final_val = 0): finding out
+        whether they are otherwise reachable is the point. See Note
+        [Finalisers and GC phases] in finalise.c.
+   (W2) The STW section at the end of a cycle no longer marks roots; it did
+        before mark delay (#13580), as in the paper's cycleHeap.
+*/
 
 void caml_mark_roots_stw (int participant_count,
                           caml_domain_state** barrier_participants)
@@ -1752,6 +2172,49 @@ void caml_mark_roots_stw (int participant_count,
   }
 }
 
+/* Note [Colours and colour rotation]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   The two colour bits of a header (HEADER_COLOR_MASK in mlvalues.h) take
+   one of four values. NOT_MARKABLE (3 << HEADER_COLOR_SHIFT) is fixed. It
+   marks static and out-of-heap blocks, free slots in pools
+   (POOL_FREE_HEADER) and, briefly, a continuation whose stack is being
+   scanned (caml_darken_cont). The other three values play the roles MARKED,
+   UNMARKED and GARBAGE, as given by caml_global_heap_state (shared_heap.h).
+   That structure is written only by the last domain in a barrier and is read
+   without synchronisation everywhere else.
+
+   During a cycle:
+   - marking turns UNMARKED into MARKED and never touches GARBAGE;
+   - sweeping turns GARBAGE into free slots and never touches UNMARKED or
+     MARKED blocks.
+   The two sets are disjoint, so a sweeper and a marker may work on headers
+   in the same pool at once: "is it GARBAGE?" has the same answer before and
+   after a concurrent mark. Markers assert that they never see GARBAGE: a
+   GARBAGE block was unreachable at the previous cycle's snapshot, so no
+   reachable block points to it. There is therefore no need for a phase
+   change between marking and sweeping: sweeping in cycle N frees what cycle
+   N-1 found dead, while marking in cycle N decides what cycle N+1 frees.
+
+   At the end of the cycle cycle_major_heap_from_stw_single calls
+   caml_cycle_heap_from_stw_single (shared_heap.c), which rotates the roles:
+
+       role      holds at end of cycle      becomes
+       MARKED    survivors and new blocks   UNMARKED  (to be proved live)
+       UNMARKED  unreachable blocks         GARBAGE   (to be swept)
+       GARBAGE   nothing (all swept)        MARKED
+
+   This relabels the whole heap in O(1) time, and is correct only if
+   (a) no GARBAGE block is left, otherwise dead blocks would turn MARKED,
+   i.e. "live", and (b) no reachable block is UNMARKED, otherwise it would
+   turn GARBAGE and be freed while still in use. (a) holds because the
+   cycle cannot reach its last phase until num_domains_to_sweep is 0, and
+   (b) because marking has terminated; see Note [Termination detection].
+
+   New blocks take the colour caml_allocation_status() (shared_heap.h):
+   UNMARKED before marking starts, MARKED after. See Note [Major GC phases
+   and mark delay] in major_gc.h.
+*/
+
 static void cycle_major_heap_from_stw_single(
   caml_domain_state* domain,
   uintnat num_domains_in_stw)
@@ -1839,6 +2302,58 @@ struct cycle_callback_params {
   int force_compaction;
 };
 
+/* Note [Ending a major cycle]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A domain that sees is_complete_phase_sweep_ephe() at the end of a
+   non-opportunistic slice (Phase_sweep_ephe, all ephemerons swept, all
+   finalise-last values found, no orphaned work) runs stw_cycle_all_domains
+   on all domains. It retries until the cycle count changes (this or another
+   domain ended the cycle). In the STW section every domain does:
+
+   1. caml_memprof_after_major_gc: update statmemprof's tables.
+   2. Empty the minor heap: a full STW minor collection, with no major slice.
+      Promoted blocks are still MARKED (the phase is Phase_sweep_ephe), so
+      they survive the rotation as UNMARKED. Afterwards no young block
+      exists.
+   3. Barrier; the last domain runs cycle_major_heap_from_stw_single. It
+      rotates the colours (see Note [Colours and colour rotation]), counts
+      the cycle in caml_major_cycles_completed, resets num_domains_to_sweep,
+      num_domains_to_mark, the ephemeron counters (ephe_cycle_info,
+      num_domains_to_ephe_sweep) and the final-update counters, sets
+      Phase_sweep_main, records work_counter_at_sweep_start and sets
+      work_counter_min_before_mark (see Note [Major GC pacing]), clears
+      caml_gc_mark_phase_requested, and frees code fragments that were
+      waiting for the end of a cycle. The counters of domains are reset to
+      the number of domains in the STW section.
+   4. With OCAMLRUNPARAM=V=1, caml_verify_heap_from_stw checks that every
+      block reachable from this domain's roots and the global roots is now
+      UNMARKED; then a barrier.
+   5. caml_cycle_heap: this domain's pools and large blocks go back on its
+      unswept lists for the new cycle; the first domain to get here also
+      adopts orphaned heaps (see Note [Orphaned pools] in shared_heap.c).
+   6. If Gc.compact asked for it, compact the heap (see Note [Compaction] in
+      shared_heap.c).
+   7. Sample statistics; reset this domain's sweeping_done, marking_done and
+      final_info->updated_first/updated_last.
+   8. A last barrier, so that no mutator resumes before every domain has
+      finished the steps above.
+
+   Unlike the phase changes within a cycle (see Note [Termination
+   detection]), the end of the cycle does not re-evaluate its completion
+   predicate inside the STW section: stw_cycle_all_domains only asserts, in
+   debug builds, that the marking, sweeping and ephemeron counters are at
+   their targets.
+
+   No marking happens here: roots are darkened later, when marking starts.
+   See Note [Roots at the start of marking].
+
+   (W1) params is copied first, because the domain that requested the STW
+        section may leave it early, and params lives on its stack.
+   (W2) A forced cycle (stw_finish_major_cycle) is already in a STW section,
+        so major_collection_slice calls stw_cycle_all_domains directly
+        (barrier_participants != NULL) instead of requesting a new one.
+*/
+
 static void stw_cycle_all_domains(
   caml_domain_state* domain, void* args,
   int participating_count,
@@ -1855,6 +2370,7 @@ static void stw_cycle_all_domains(
    * mysteriously put all domains back into mark/sweep.
    */
   CAML_EV_BEGIN(EV_MAJOR_MEMPROF_CLEAN);
+  /* See Note [Memprof tracked blocks are weak] in memprof.c. */
   caml_memprof_after_major_gc(domain);
   CAML_EV_END(EV_MAJOR_MEMPROF_CLEAN);
 
@@ -1940,6 +2456,7 @@ static void stw_cycle_all_domains(
  * Major GC phases
  ******************************************************************************/
 
+/* See Note [Termination detection]. */
 static int is_complete_phase_sweep_and_mark_main (void)
 {
   return
@@ -2078,6 +2595,7 @@ static void major_collection_slice(intnat howmuch,
 
     while (!domain_state->sweeping_done &&
            (budget = get_major_slice_work(mode)) > 0) {
+      /* See Note [Pool lists and sweeping] in shared_heap.c. */
       intnat left = caml_sweep(domain_state->shared_heap, budget);
       intnat work_done = budget - left;
 
@@ -2093,6 +2611,7 @@ static void major_collection_slice(intnat howmuch,
   }
 
   if (domain_state->sweeping_done && !caml_marking_started()) {
+    /* See Note [Major GC phases and mark delay] in major_gc.h. */
     /* We do not immediately trigger a minor GC, but instead wait for
      * the next one to happen normally. This gives some chance that
      * other domains will finish sweeping as well.
@@ -2151,6 +2670,7 @@ mark_again:
      *   because we have to do it (and therefore advance the phase) in domains
      *   which don't allocate. */
 
+    /* See Note [Finalisers and GC phases] in finalise.c. */
     if (caml_gc_phase == Phase_mark_final &&
         caml_final_update_first(domain_state)) {
       /* This domain has updated finalise first values */
@@ -2169,6 +2689,7 @@ mark_again:
       /* Nothing has been marked while updating last */
     }
 
+    /* See Note [Orphaned work never outlives a cycle]. */
     if (!caml_domain_is_terminating()){
       adopt_orphaned_work(caml_global_heap_state.MARKED);
     }
@@ -2271,6 +2792,7 @@ mark_again:
               domain_state->stat_blocks_marked - blocks_marked_before);
 
   if (mode != Slice_opportunistic && is_complete_phase_sweep_ephe()) {
+    /* See Note [Ending a major cycle]. */
     /* To handle the case where multiple domains try to finish the major cycle
        simultaneously, we loop until the current cycle has ended, ignoring
        whether [caml_try_run_on_all_domains] succeeds. */
@@ -2364,6 +2886,8 @@ static void stw_finish_major_cycle (caml_domain_state* domain, void* arg,
   CAML_EV_END(EV_MAJOR_FINISH_CYCLE);
 }
 
+/* See Note [Why Gc.full_major runs three cycles] in gc_ctrl.c. */
+/* See (W5) in Note [Stop-the-world sections] in domain.c. */
 void caml_finish_major_cycle (int force_compaction)
 {
   uintnat saved_major_cycles = caml_major_cycles_completed;
@@ -2461,6 +2985,7 @@ int caml_init_major_gc(caml_domain_state* d) {
   if (caml_gc_phase == Phase_sweep_main) {
     /* This fresh domain will allocate UNMARKED until we start
      * marking, so must mark in this cycle. */
+    /* See (W1) in Note [Major GC phases and mark delay] in major_gc.h. */
     d->sweeping_done = 1;
     d->marking_done = 0;
     (void)caml_atomic_counter_incr(&num_domains_to_mark);

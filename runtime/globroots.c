@@ -148,6 +148,7 @@ CAMLexport void caml_remove_generational_global_root(value *r)
 
 /* Modify the value of a global C root of the generational kind */
 
+/* See Note [Roots at the start of marking] in major_gc.c. */
 CAMLexport void caml_modify_generational_global_root(value *r, value newval)
 {
   enum gc_root_class c;

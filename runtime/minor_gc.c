@@ -42,10 +42,115 @@
 #include "caml/startup_aux.h"
 #include "caml/weak.h"
 
+/* Note [Minor GC overview]
+   ~~~~~~~~~~~~~~~~~~~~~~~~
+   Each domain allocates into its own minor heap arena, but the minor heaps
+   of all domains are always collected together, in one stop-the-world
+   (STW) section in which every domain promotes live young blocks to the
+   shared major heap in parallel.  (The concurrent design with a read
+   barrier described in the ICFP 2020 paper was dropped: it changed the C
+   API and was slower.)
+
+   A domain that wants a minor GC (arena full, remembered set over its
+   threshold, Gc.minor, start of marking, ...) sets [requested_minor_gc];
+   [caml_poll_gc_work] then calls [caml_empty_minor_heaps_once], which loops
+   on [caml_try_empty_minor_heap_on_all_domains] until a minor collection,
+   possibly one led by another domain, has started since the call.
+   [caml_empty_minor_heap_setup] runs once, on the STW leader, before the
+   other domains are interrupted.  It samples [caml_gc_mark_phase_requested]
+   once so that all participants agree on whether to start marking.
+
+   Every participant then runs [caml_stw_empty_minor_heap_no_major_slice]:
+
+   (1) [caml_empty_minor_heap_promote] promotes from, in this order:
+       - the global roots, by participating[0] only, as they are shared;
+       - the remembered sets ([major_ref]) of all participants; each table
+         is cut into participating_count slices and each domain takes one
+         slice of every table (a static split, no work stealing);
+       - this domain's Gc.finalise values and memprof roots;
+       - then a first [oldify_mopup], which also handles this domain's
+         ephemeron table (see Note [Ephemerons at minor GC] in weak.c);
+       - this domain's local roots: CAMLparam/CAMLlocal frames, the current
+         fiber and its parents, and (through [caml_scan_roots_hook]) the
+         stacks of the other systhreads of this domain;
+       - then a second [oldify_mopup], without ephemerons.
+       Suspended fibers are not roots: the stack of a continuation is
+       scanned when its young Cont_tag block is promoted.
+   (2) The domain resets its arena, records statistics, and arrives at
+       [minor_gc_end_barrier].  When the last participant arrives, every
+       promotion by every domain is complete.  A domain that has left the
+       barrier and finished the STW handler resumes its mutator, even if
+       other domains are still in the handler.
+   (3) After leaving the barrier, before resuming its own mutator, each
+       domain does the work that needs the final outcome of promotion on
+       its own arena: [ephe_clean_minor] (if it locked ephemeron keys),
+       [caml_memprof_after_minor_gc], [custom_finalize_minor],
+       [caml_final_update_last_minor], and finally it clears its tables.
+       If marking was requested, [caml_mark_roots_stw] runs between the
+       memprof update and custom finalisation, while all minor heaps are
+       empty (see Note [Major GC phases and mark delay] in major_gc.h).
+
+   Note [Promotion protocol] explains how domains racing to promote the same
+   block agree on one copy; Note [Pointers between minor heaps] explains why
+   a domain may point into another domain's arena at all.  The same handler
+   also runs inside other STW sections (end of a major cycle, resizing the
+   minor heaps reservation) through
+   [caml_empty_minor_heap_no_major_slice_from_stw]; there the setup is run
+   by the last domain to reach a global barrier.
+*/
+
 struct generic_table CAML_TABLE_STRUCT(char);
 
 CAMLexport atomic_uintnat caml_minor_collections_count;
 CAMLexport atomic_uintnat caml_major_slice_epoch;
+
+/* Note [Pointers between minor heaps]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A domain may hold pointers into the minor heap arena of another domain,
+   and may store them into its own young blocks or into major blocks.
+   Is_young tests membership of the whole minor heaps reservation, not of
+   the current domain's arena, and neither the mutator nor the write
+   barrier checks which arena a young pointer belongs to.  Such a pointer
+   reaches another domain only through shared memory: its owner A stores
+   it into a major (or static) field, which records that field in A's
+   remembered set, and domain B loads it.  B may then store it into its own
+   young blocks (no barrier) or into another major field (recorded in B's
+   remembered set).  Pointers between minor heaps are recorded nowhere.
+
+   This is sound because of the following invariants.
+
+   (I1) All minor heaps are collected together, in one STW section, and
+        the remembered sets of all participants are scanned in it (see
+        Note [Minor GC overview]).  A young block reachable from any root,
+        remembered set or promoted block is promoted whichever arena it is
+        in.  The copy is allocated in the shared heap of the domain that
+        promotes it, which need not be its owner.
+   (I2) Several domains may try to promote the same block; Note
+        [Promotion protocol] ensures there is exactly one copy.
+   (I3) No domain resumes its mutator, so no arena is reused, until every
+        participant has arrived at [minor_gc_end_barrier].  By then every
+        promotion is complete and every recorded reference forwarded.
+   (I4) Once a domain has left the barrier, no other domain holds a
+        pointer into its arena, but other domains may already be
+        allocating into theirs.  So code after the barrier may test whether
+        a block was promoted (header 0) only on blocks of its own arena.
+        This is why ephemeron keys are locked only when they are in this
+        domain's arena (other young keys are simply promoted), and it holds
+        for custom blocks and memprof-tracked blocks because they are
+        always recorded by the domain that allocated them.
+        caml_final_update_last_minor also tests young Gc.finalise_last
+        values, and nothing we know of restricts those to the registering
+        domain's arena.
+   (I5) A terminating domain must take part in a last minor collection
+        while it still participates in STW sections, and may decommit its
+        arena only after it has left the participant set (see Note [Domain
+        termination] in domain.c).
+
+   The price of this design is that no domain can collect its minor heap on
+   its own: every minor GC stops all domains.  See also Note [MM] in
+   memory.c (release stores ensure publication safety) for why B sees
+   initialised contents when it follows such a pointer.
+*/
 
 static caml_plat_barrier minor_gc_end_barrier = CAML_PLAT_BARRIER_INITIALIZER;
 
@@ -162,6 +267,59 @@ static value alloc_shared(caml_domain_state* d,
   return Val_hp(mem);
 }
 
+/* Note [Promotion protocol]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~
+   In a parallel minor GC several domains may reach the same young block at
+   once (through the shared remembered sets, or because blocks may point
+   into other domains' arenas; see Note [Pointers between minor heaps]).
+   Promotion is therefore a small state machine on the block's header:
+
+       original header --CAS--> In_progress_update_val --release--> 0
+                                                   (after field 0 := copy)
+
+   [oldify_one] first allocates the major copy ([alloc_shared]) and fills in
+   what other domains may need as soon as the block is seen as promoted: for
+   a closure, the unscannable prefix (code pointers, closure info and any
+   infix headers) from field 2 onwards; for a No_scan_tag block, all of its
+   fields.  [try_update_object_header] then CASes the header from the value
+   it read to In_progress_update_val.  The winner stores the forwarding
+   pointer into field 0 (relaxed) and then stores the header 0 with release
+   ordering.  [get_header_val] loads the header with acquire ordering and,
+   if it is In_progress_update_val, spins until it is 0, so a domain that
+   sees header 0 also sees the forwarding pointer and what was copied
+   before the CAS.  A loser spins until the header is 0, turns its own copy
+   into a No_scan_tag block of the same size (garbage, left for the major
+   GC) and uses the winner's copy.
+
+   Only the winner fills in the rest of the copy: [oldify_one] either
+   follows a one-field block's only field itself, pushes the block on its
+   own todo list, from which [oldify_mopup] later copies the remaining
+   fields, or, for a Cont_tag block, copies its fields and scans the
+   continuation's stack.  These later writes are only guaranteed to be
+   visible to other domains after [minor_gc_end_barrier].  The prefix, by
+   contrast, must be in place before the header is published: another
+   domain may at once turn an infix pointer into the closure into a pointer
+   into the copy, and must find a valid Infix_tag header there.  Fields 0
+   and 1 of the copy are skipped because they hold the saved field 0 and
+   the todo-list link.
+
+   (W1) Neither sentinel can be the header of a live minor block, which
+        always has wosize >= 1 and colour 0: the promoted header is 0 and
+        In_progress_update_val is header 0 with the lowest colour bit set.
+        Neither has Infix_tag.
+   (W2) If [caml_domain_alone()] holds, no other domain can race:
+        [try_update_object_header] writes the header and the forwarding
+        pointer with plain stores and no CAS.
+   (W3) After [minor_gc_end_barrier] all promotion is complete, so the
+        bookkeeping done after it may read headers with plain Hd_val,
+        without spinning; it may do so only on its own arena (Note [Pointers
+        between minor heaps]).
+   (W4) The copy's colour is [caml_allocation_status()]: MARKED once
+        marking has started (blocks promoted during marking are allocated
+        black and survive the cycle), UNMARKED otherwise.  A loser's
+        discarded copy gets the same colour.
+*/
+
 /* in progress updates are zeros except for the lowest color bit set to 1
    that is, reserved == wosize == tag == 0, color == 1 */
 #define In_progress_update_val Make_header(0, 0, 1 << HEADER_COLOR_SHIFT)
@@ -189,6 +347,7 @@ header_t caml_get_header_val(value v) {
 }
 
 
+/* See Note [Promotion protocol]. */
 static int try_update_object_header(value v, volatile value *p, value result,
                                     mlsize_t infix_offset) {
   int success = 0;
@@ -233,6 +392,7 @@ static int try_update_object_header(value v, volatile value *p, value result,
 }
 
 /* oldify_one is a no-op outside the minor heap. */
+/* See Note [Generational stack scanning] in stack.h. */
 static scanning_action_flags oldify_scanning_flags =
   SCANNING_ONLY_YOUNG_VALUES | SCANNING_ONLY_RECENT_FRAMES;
 
@@ -272,6 +432,7 @@ static void oldify_one (void* st_v, value v, volatile value *p)
     }
   } while (tag == Infix_tag);
 
+  /* See Note [Continuation marking] in fiber.c. */
   if (tag == Cont_tag) {
     value stack_value = Field(v, 0);
     CAMLassert(Wosize_hd(hd) == 2);
@@ -468,6 +629,7 @@ again:
      The condition that it must be our *own* minor heap is important: checking
      whether a block was promoted after minor GC completes is safe only on our
      own heap, because other domains will immediately begin reusing theirs. */
+  /* See (I4) in Note [Pointers between minor heaps]. */
   if( do_ephemerons ) {
     /* Limits of *this* minor heap, not other domains' */
     value young_start = (value)Caml_state->young_start;
@@ -695,6 +857,7 @@ caml_empty_minor_heap_promote(caml_domain_state* domain,
   domain->young_ptr = domain->young_end;
   /* Trigger a GC poll when half of the minor heap is filled. At that point, a
    * major slice is scheduled. */
+  /* See Note [Allocation triggers and young_limit] in domain_state.tbl. */
   domain->young_trigger = domain->young_start
     + (domain->young_end - domain->young_start) / 2;
   caml_memprof_set_trigger(domain);
@@ -717,6 +880,7 @@ caml_empty_minor_heap_promote(caml_domain_state* domain,
      so that all writes performed by a domain before arrival "happen-before" any
      domain leaves the barrier. However, any code after arrival, including the
      code between the two steps, can potentially race with mutator code.
+     See Note [Minor GC overview] and Note [Pointers between minor heaps].
   */
 
   /* arrive at the barrier */
@@ -869,6 +1033,7 @@ int caml_do_opportunistic_major_slice
    agree on whether the roots should be marked, this variable is sampled
    only once, instead of having domains check it individually.
 */
+/* See Note [Major GC phases and mark delay] in major_gc.h. */
 void caml_empty_minor_heap_setup(caml_domain_state* domain_unused,
                                  void *mark_requested_p) {
   /* Check whether the mark phase has been requested */
@@ -918,6 +1083,7 @@ caml_stw_empty_minor_heap_no_major_slice(caml_domain_state* domain,
 
   /* while the minor heap is empty, allow the major GC to mark roots */
   if (mark_requested)
+    /* See Note [Roots at the start of marking] in major_gc.c. */
     caml_mark_roots_stw(participating_count, participating);
 
   CAML_EV_BEGIN(EV_MINOR_FINALIZED);
@@ -994,6 +1160,7 @@ int caml_try_empty_minor_heap_on_all_domains (void)
 
 /* must be called outside a STW section, will retry until we have emptied our
    minor heap */
+/* See (W5) in Note [Stop-the-world sections] in domain.c. */
 void caml_empty_minor_heaps_once (void)
 {
   uintnat saved_minor_cycle = atomic_load_relaxed(&caml_minor_cycles_started);
@@ -1017,6 +1184,7 @@ void caml_empty_minor_heaps_once (void)
 /* Called by minor allocations when [Caml_state->young_ptr] reaches
    [Caml_state->young_limit]. We may have to either call memprof or
    the gc. */
+/* See Note [Allocation triggers and young_limit] in domain_state.tbl. */
 void caml_alloc_small_dispatch (caml_domain_state * dom_st,
                                 intnat wosize, int flags,
                                 int nallocs, unsigned char* encoded_alloc_lens)

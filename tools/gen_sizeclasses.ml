@@ -27,6 +27,7 @@ let max_overhead = 0.101
   appropriate size maintain this property. To be precise, slots whose size is a
   multiple of cache line are laid out in such a way, that their boundaries
   coincide with boundaries between cache lines.
+  See Note [Pools and free runs] in runtime/shared_heap.c.
 *)
 let required_for_contended_atomic = function
   | 16 | 32 -> true

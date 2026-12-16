@@ -19,6 +19,7 @@ type 'a t = 'a lazy_t
 
 exception Undefined
 
+(* See Note [Marking lazy values] in runtime/major_gc.c. *)
 (* [update_to_forcing blk] tries to update a [blk] with [lazy_tag] to
    [forcing_tag] using compare-and-swap (CAS), taking care to handle concurrent
    marking of the header word by a concurrent GC thread. Returns [0] if the

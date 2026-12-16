@@ -68,6 +68,7 @@ void caml_garbage_collection(void)
     int nallocs = *alloc_len++;
     intnat allocsz = 0;
 
+    /* See Note [Polling and safepoints] in asmcomp/polling.ml. */
     if (nallocs == 0) {
       /* This is a poll */
       caml_process_pending_actions();

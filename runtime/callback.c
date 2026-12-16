@@ -52,6 +52,7 @@
  * is executing to ensure that the garbage collector follows the
  * stack parent
  */
+/* See Note [Continuation marking] in fiber.c. */
 Caml_inline value alloc_and_clear_stack_parent(caml_domain_state* domain_state)
 {
   struct stack_info* parent_stack = Stack_parent(domain_state->current_stack);

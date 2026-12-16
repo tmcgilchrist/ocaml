@@ -456,6 +456,7 @@ static_assert((1 << SRC_TYPE_BITS) >= CAML_MEMPROF_NUM_SOURCE_KINDS, "");
  * bits in the final word). */
 
 struct entry_s {
+  /* See Note [Memprof tracked blocks are weak]. */
   /* Memory block being sampled. This is a weak GC root. Note that
    * during the allocation callback of a block allocated directly by OCaml,
    * this may be a comballoc offset (and the `offset` flag set). */
@@ -1443,6 +1444,46 @@ static void domain_apply_actions(memprof_domain_t domain, bool young,
 
 /**** GC interface ****/
 
+/* Note [Memprof tracked blocks are weak]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   An entry holds its tracked block weakly: sampling a block must not
+   change its lifetime. The entry's user_data and each table's config are
+   strong roots. caml_memprof_scan_roots visits the block pointers only
+   when [weak] is true; the minor GC and the major GC's root marking pass
+   false.
+
+   Instead of being scanned, block pointers are updated after each
+   collection, at a point where the block's fate is final:
+   - caml_memprof_after_minor_gc runs after the minor GC's final barrier
+     (#14057), when all domains have finished promoting. A young block
+     with a promoted header is replaced by its new address; any other
+     young block is dead.
+   - caml_memprof_after_major_gc runs in stw_cycle_all_domains
+     (major_gc.c) before the colours rotate, when marking is complete and
+     an UNMARKED block is unreachable. Rotation turns such blocks into
+     GARBAGE for the next sweep, so the entry is cleared before the block
+     can be freed.
+   A dead block's pointer is replaced by Val_unit and its deallocation
+   callback becomes due; a promotion makes the promotion callback due.
+
+   Compaction moves blocks, so it is the one scan with [weak] true: it
+   must relocate the tracked pointers as well as the strong roots.
+
+   No darkening is needed when memprof reads an entry, because memprof
+   never gives the tracked block back to OCaml code.
+
+   (W1) During the allocation callback of a block allocated from OCaml
+   the block does not exist yet: [block] holds an offset into the
+   combined allocation and the [offset] flag is set. Every scan and
+   update skips such entries.
+
+   (W2) A table only holds young blocks of its own domain's minor heap: a
+   domain samples only its own allocations, and a terminating domain's
+   tables are orphaned after its minor heap has been emptied. So the
+   promoted-header test is only applied to the domain's own minor heap,
+   which is safe after the barrier.
+*/
+
 /* Root scanning */
 
 struct scan_closure {
@@ -1970,6 +2011,7 @@ static void maybe_track_block(memprof_domain_t domain,
  * calls do not change the statistical properties of the sampling
  * because of the memorylessness of the geometric distribution. */
 
+/* See Note [Allocation triggers and young_limit] in domain_state.tbl. */
 void caml_memprof_set_trigger(caml_domain_state *state)
 {
   memprof_domain_t domain = state->memprof;

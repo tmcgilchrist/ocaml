@@ -282,6 +282,7 @@ next_chunk:
 
   while(1) {
 #ifdef Already_scanned
+      /* See Note [Generational stack scanning] in stack.h */
       if ((fflags & SCANNING_ONLY_RECENT_FRAMES) != 0) {
         /* Stop here if the frame has been scanned during earlier GCs  */
         if (Already_scanned(sp, retaddr)) break;
@@ -549,6 +550,7 @@ int caml_try_realloc_stack(asize_t required_space)
     }
   }
 
+  /* See Note [Fiber stack lifetime] */
   caml_free_stack(old_stack);
   Caml_state->current_stack = new_stack;
   return 1;
@@ -599,6 +601,51 @@ void caml_free_stack_cache (struct stack_info** stack_cache)
   caml_stat_free(stack_cache);
 }
 
+/* Note [Fiber stack lifetime]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   Fiber stacks are allocated with caml_stat_alloc (or mmap, with
+   USE_MMAP_MAP_STACK), outside the OCaml heap. They have no header and
+   the sweeper never sees them. The GC reaches a stack only as the current
+   stack of a domain or systhread, through the Stack_parent chain of such
+   a stack, or through field 0 of a continuation (Cont_tag) block.
+
+   caml_free_stack releases a stack (to this domain's cache, or to the
+   system) in only these cases:
+   - the fiber's computation returns or raises to its parent fiber: the
+     caml_runstack return paths in the architecture's .S file, and the
+     return and raise paths of the bytecode interpreter (interp.c);
+   - caml_try_realloc_stack has copied it to a larger stack;
+   - a systhread terminates (its current stack; caml_thread_free_info in
+     st_stubs.c);
+   - the domain terminates (its current stack; caml_free_stack_cache
+     frees the cache).
+
+   Nothing frees a stack when its continuation becomes unreachable: the
+   sweeper has no case for Cont_tag and continuations carry no finaliser.
+   The stack of a continuation that is dropped without being continued or
+   discontinued therefore leaks, and the values its frames reference
+   become garbage. This is the documented contract of effect handlers (the
+   manual's chapter on effect handlers: "Not resuming continuations will
+   leak the memory allocated for the fibers"). Discontinuing a
+   continuation unwinds its fiber, which then frees its stack normally.
+   Effect.Shallow.fiber allocates a stack before any resumption and is
+   subject to the same rule.
+
+   (W1) Stacks are not tied to a domain. A continuation captured on one
+   domain may be resumed on another; when its fiber finishes, the stack
+   goes into the cache of the domain where it finished.
+
+   (W2) While a stack is in the cache, its exception_ptr field links the
+   bucket's free list and its id field counts the stacks in the bucket.
+   At most caml_cache_stacks_per_class stacks are kept per bucket.
+
+   (W3) A stack is never freed while another domain is scanning it: to
+   finish, its fiber must first be resumed, and resumption waits for the
+   scan (see (W3) in Note [Continuation marking]).
+
+   (W4) caml_live_stacks_memory counts every allocated stack, including
+   cached and leaked ones.
+*/
 void caml_free_stack (struct stack_info* stack)
 {
   CAMLnoalloc;
@@ -638,6 +685,67 @@ void caml_free_gc_regs_buckets(value *gc_regs_buckets)
 }
 
 
+/* Note [Continuation marking]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A fiber stack is not an OCaml block: the GC reaches a suspended stack
+   only through field 0 of the continuation (Cont_tag) that owns it (field
+   1 points to the last fiber of the chain and is not scanned), and the
+   mutator writes stack frames without any write barrier. Under
+   snapshot-at-the-beginning this gives one rule: once marking has
+   started, a stack held by an old continuation must be scanned before it
+   runs again. Otherwise the resumed code could store a value that only
+   the stack referenced into an object that is already marked, and that
+   value would never be marked.
+
+   The scan is done by caml_darken_cont (major_gc.c), never through the
+   mark stack. The colour of the continuation's header acts as a lock:
+
+     UNMARKED --CAS--> NOT_MARKABLE --scan whole chain--> MARKED (release)
+
+   The domain whose CAS succeeds scans the whole fiber chain with
+   caml_darken and then publishes MARKED with a release store. Markers act
+   only on UNMARKED headers, so a marker that finds NOT_MARKABLE skips the
+   block: its owner will finish it. caml_darken_cont returns only after it
+   has read MARKED with an acquire load, so its caller knows that the scan
+   is complete and that no other domain is still reading the stack.
+
+   caml_continuation_use_noexc calls caml_darken_cont before taking the
+   stack whenever the continuation is old and marking has started. The
+   resuming mutator therefore either does the scan itself or waits for the
+   domain that is doing it. This is the "lock on the fiber" of the ICFP
+   2020 paper (section 5.4), except that the lock is on the continuation
+   object and a mutator that wins the race scans instead of waiting.
+
+   (W1) Young continuations are not darkened. Marking starts at the end of
+   a minor GC, when all minor heaps are empty, so a young continuation was
+   created by a perform after marking started. Its stack was running
+   during marking, so it was part of a domain's current fiber chain when
+   roots were marked, or was created during marking, or was resumed
+   through this function: its contents are covered by the snapshot. When
+   the continuation is promoted it gets the allocation colour (MARKED), so
+   the major GC never scans its stack in this cycle.
+
+   (W2) In Phase_sweep_main nothing is darkened, since MARKED has no
+   meaning before marking starts (the caml_marking_started test, #13580).
+
+   (W3) The acquire load of MARKED orders the scanner's reads of the stack
+   before the resumer's writes to it, and before caml_free_stack when the
+   fiber finishes (#12969).
+
+   (W4) The scan covers the handler closures, and young or already-marked
+   continuations are covered by (W1), so
+   caml_continuation_use_and_update_handler_noexc may overwrite the
+   handlers with plain stores once it owns the stack.
+
+   (W5) C callbacks park the caller's parent fibers in a fresh continuation
+   (alloc_and_clear_stack_parent in callback.c) and take them back with
+   caml_continuation_use, so the same rule covers them.
+
+   (W6) The scan is credited as the size of the continuation block only,
+   whatever the depth of the stack.
+
+   See also Note [Fiber stack lifetime].
+*/
 CAMLprim value caml_continuation_use_noexc (value cont)
 {
   value v;
@@ -682,6 +790,7 @@ CAMLprim value caml_continuation_use_and_update_handler_noexc
   value stack;
   struct stack_info* stk;
 
+  /* See (W4) in Note [Continuation marking]. */
   stack = caml_continuation_use_noexc (cont);
   stk = Ptr_val(stack);
   if (stk == NULL) {
