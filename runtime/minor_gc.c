@@ -955,10 +955,10 @@ static void ephe_clean_minor (caml_domain_state* domain)
 }
 
 /* Finalize dead custom blocks and do the accounting for the live
-   ones. This must be done right after leaving the barrier. At this
-   point, all domains have finished minor GC, but this domain hasn't
-   resumed running OCaml code. Other domains may have resumed OCaml
-   code, but they cannot have any pointers into our minor heap. */
+   ones. This must be done after leaving the barrier and before this
+   domain resumes running OCaml code. At this point, all domains have
+   finished minor GC. Other domains may have resumed OCaml code, but
+   they cannot have any pointers into our minor heap. */
 static void custom_finalize_minor (caml_domain_state * domain)
 {
   for (struct caml_custom_elt *elt = domain->minor_tables->custom.base;
