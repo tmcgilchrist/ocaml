@@ -1449,9 +1449,9 @@ void caml_compact_heap(caml_domain_state* domain_state,
     2. Proceed through the roots and the heap, updating pointers to evacuated
        blocks to point to the new location of the block. Update finalisers and
        ephemerons too.
-    3. Go through pools evacuated and release them. Finally free all but
-        one pool in the freelist.
-    4. One domain needs to release the pools in the freelist back to the OS.
+    3. Go through pools evacuated and release them back to the OS.
+    4. One domain needs to release all the pools in the freelist back to
+       the OS.
 
     The algorithm requires one full pass through the whole heap (pools and large
     allocations) to rewrite pointers, as well as two passes through the
