@@ -616,7 +616,7 @@ asize_t caml_norm_minor_heap_size (intnat wsize)
   we need to change the global minor heaps reservation. This is done
   by a STW section that first performs a minor collection and
   deallocates the arena of each domain. See
-  [stw_resize_minor_heap_reservation].
+  [stw_resize_minor_heaps_reservation].
   In that section the last domain to reach the barrier unmaps the old
   reservation and maps a new one, possibly at a different address;
   each domain then commits a new arena of its *previous* size, from
