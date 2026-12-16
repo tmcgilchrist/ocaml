@@ -23,6 +23,57 @@ open Format_doc
 module Int = Numbers.Int
 module String = Misc.Stdlib.String
 
+(* Note [Polling and safepoints]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A domain can join a stop-the-world section (a minor collection, the
+   end of a major GC phase or cycle), run signal handlers or serve other
+   asynchronous requests only when it reaches a safepoint: a point where
+   OCaml code may call into the runtime and where a frame descriptor
+   describes every live register. In native code the safepoints are the
+   allocation points ([Ialloc]) and the polls ([Ipoll]) that this module
+   adds. A poll is an allocation of zero words: it compares the
+   allocation pointer with [young_limit] and calls [caml_call_gc] if the
+   limit has been raised (see Note [Allocation triggers and young_limit]
+   in runtime/caml/domain_state.tbl). Its frame descriptor has an empty
+   list of allocation sizes, which is how [caml_garbage_collection]
+   tells a poll from an allocation.
+
+   A domain that never reaches a safepoint stalls every other domain at
+   the next stop-the-world section, so OCaml code must not run for an
+   unbounded time without one. The guarantee is structural; no
+   instructions are counted (the ICFP 2020 multicore paper describes a
+   Feeley-style bound instead):
+
+   (1) Loops. [polled_loops_analysis] finds the loop heads (recursive
+       handlers) from which some path can go round the loop without
+       crossing an [Ialloc], an [Ipoll], a return or a tail call (tail
+       calls are covered by (2); a non-tail call does not count).
+       [instr_body] puts an [Ipoll] before each [Iexit] that jumps back
+       to such a handler.
+
+   (2) Tail calls. Polling before the Potentially Recursive Tail Calls
+       (PRTCs) suffices, by the argument in "A note on Potentially
+       Recursive Tail Calls" below. A PRTC is a tail call to the current
+       function, to a later one in definition order within a compilation
+       unit and dependency order between units, or to an unknown
+       function. [requires_prologue_poll] tells [Selectgen] to add
+       an [Ipoll] in the prologue of a function that can reach a PRTC
+       without crossing a poll or an allocation.
+
+   (3) Non-tail recursion is not polled: it is bounded by the stack
+       size. Straight-line code is bounded by the program size.
+
+   [caml_apply*] and [caml_send*] are assumed never to poll; they are not
+   instrumented, and tail calls to them are PRTCs. A function annotated
+   [@poll error] must contain no poll, allocation, OCaml call or
+   allocating external call; [instrument_fundecl] reports any it finds.
+
+   Polls exist only in OCaml code. C code that runs for a long time must
+   call [caml_process_pending_actions] or release the domain lock
+   ([caml_enter_blocking_section]) so that stop-the-world requests can be
+   served.
+*)
+
 let function_is_assumed_to_never_poll func =
   String.starts_with ~prefix:"caml_apply" func
   || String.starts_with ~prefix:"caml_send" func

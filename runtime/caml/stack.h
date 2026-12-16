@@ -112,6 +112,32 @@
 #define CODE_POINTER_MARK_BIT 0
 #endif
 
+/* Note [Generational stack scanning]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   On targets that define CODE_POINTER_MARK_BIT (POWER, RISC-V and ARM64)
+   the minor GC does not rescan stack frames it has already scanned. With
+   SCANNING_ONLY_RECENT_FRAMES (see scan_stack_frames in fiber.c) it sets
+   the mark bit in the saved return address of every frame it visits, and
+   stops at the first frame whose saved return address already has the
+   bit set. On amd64 and s390x every scan visits the whole stack.
+
+   This is sound because a frame's slots are written only by its own
+   function, and that function can only run again after the frames above
+   it have been popped. It then reaches the GC only through a new call,
+   which saves a new, unmarked return address. So a marked return address
+   identifies a frame that has not run since an earlier minor GC scanned
+   it, and the same holds for every frame below it. Those frames contain
+   no young pointers: the earlier scan replaced them with the promoted
+   copies.
+
+   Scans that need every frame (major GC, compaction, heap verification)
+   pass no flag, and scan_stack_frames masks the bit off. Every other
+   reader of saved return addresses must also ignore the bit: use
+   Saved_return_address, not Saved_return_address_raw. The hardware
+   ignores it on return (RISC-V jalr clears bit 0, POWER blr ignores the
+   low bits, ARM64 Linux ignores the top byte) or the code generator masks
+   it before ret (ARM64 elsewhere, see asmcomp/arm64/emit.mlp).
+*/
 #ifdef CODE_POINTER_MARK_BIT
 #define CODE_POINTER_MARK_MASK ((uintnat) 1 << CODE_POINTER_MARK_BIT)
 #define Already_scanned(sp, retaddr) ((retaddr) & CODE_POINTER_MARK_MASK)

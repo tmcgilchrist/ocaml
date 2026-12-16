@@ -263,6 +263,38 @@ CAMLprim value caml_gc_major(value v)
   return caml_get_value_or_raise(gc_major_res(0));
 }
 
+/* Note [Why Gc.full_major runs three cycles]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   caml_finish_major_cycle does not run a fresh cycle. It makes marking
+   start if it has not started yet (request_mark_phase, then a minor
+   collection), and then drives the current cycle to its end. Freeing every
+   block that is unreachable when Gc.full_major is called can take three
+   such calls. Let X be such a block, and N the current cycle.
+
+   1. X may already be MARKED in cycle N: it was reachable when N's marking
+      started (the snapshot), or it was allocated or promoted after that.
+      It survives N, and the colour rotation at the end of N makes it
+      UNMARKED.
+   2. In cycle N+1, X is not reachable from the roots, so it stays UNMARKED
+      and the rotation at the end of N+1 makes it GARBAGE. This is the cycle
+      that finds X dead: weak pointers and ephemeron keys to X are cleared in
+      N+1's Phase_sweep_ephe, and a finaliser attached to X is scheduled.
+   3. Cycle N+2 sweeps X and frees its memory.
+   If N had not started marking when Gc.full_major was called, X is UNMARKED
+   in N, step 1 does not apply, and X is freed one cycle earlier.
+
+   caml_process_pending_actions_res runs between cycles, so finalisers
+   scheduled in N+1 run before the third cycle. A value with a Gc.finalise
+   finaliser is darkened when it is scheduled, since it is passed to the
+   finaliser, so its memory is only freed by a later collection (gc.mli
+   documents this).
+
+   caml_gc_compaction runs the same three cycles and compacts the heap at
+   the end of the third (see Note [Ending a major cycle] in major_gc.c).
+   After the third cycle both call caml_reset_major_pacing(true): the sweep
+   of a synchronous cycle counted only live data, with no floating garbage.
+*/
+
 static caml_result gc_full_major_res(void)
 {
   CAML_EV_BEGIN(EV_EXPLICIT_GC_FULL_MAJOR);
@@ -297,6 +329,7 @@ CAMLprim value caml_gc_major_slice (value v)
   return caml_get_value_or_raise(result);
 }
 
+/* See Note [Compaction] in shared_heap.c. */
 CAMLprim value caml_gc_compaction(value v)
 {
   Caml_check_caml_state();

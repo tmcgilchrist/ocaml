@@ -38,6 +38,49 @@ CAMLalign(sizeof(value)) static value weak_dummy[] =
 value caml_ephe_none = (value)&weak_dummy[1];
 value caml_ephe_locked = (value)&weak_dummy[3];
 
+/* Note [Ephemerons at minor GC]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   Ephemerons are always allocated in the major heap (caml_ephe_create),
+   but their keys and data may point into minor heaps. Every store of a
+   young value into an ephemeron field must record the (ephemeron,
+   offset) pair in the storing domain's ephe_ref table
+   (add_to_ephe_ref_table): ephe_write_barrier does this for the
+   mutator's writes, and caml_ephe_clean for its short-circuiting of
+   Forward keys. Ephemeron fields never go into the ordinary remembered
+   set, because the minor GC treats keys weakly. A young pointer in an
+   ephemeron that is not in any ephe_ref table is left dangling by the
+   next minor GC.
+
+   For each entry, oldify_mopup (minor_gc.c):
+   - promotes a data field unconditionally. Whether the data is live
+     depends on the ephemeron and all its keys, possibly on other
+     domains; that hard case is left to the major GC;
+   - *locks* a key that points into the collecting domain's own minor
+     heap and is not yet promoted: it CASes the field to
+     caml_ephe_locked and saves the old pointer in the entry;
+   - promotes any other key, for example one in another domain's minor
+     heap.
+   After the minor GC's final barrier, when every domain has finished
+   promoting, ephe_clean_minor unlocks each locked key: it stores the
+   forwarded pointer if the key was promoted through some other path, and
+   otherwise stores caml_ephe_none and clears the data. A young value
+   reachable only from ephemeron keys is thus collected by the minor GC
+   (#13643). Only the domain's own minor heap may be examined after the
+   barrier, because other domains reuse theirs as soon as they leave it.
+
+   (W1) Between the barrier and ephe_clean_minor other domains may run
+   mutators and major slices and see caml_ephe_locked (see the comment on
+   caml_ephe_await_key below). Mutator key reads go through Ephe_key or
+   caml_ephe_await_key.
+
+   (W2) ephe_mark (major_gc.c) reads keys with a plain load. A locked key
+   points to a static block with a NOT_MARKABLE header, so it counts as a
+   live key and the data is kept for this round: a conservative outcome.
+
+   (W3) caml_ephe_none and caml_ephe_locked are static blocks with
+   NOT_MARKABLE headers, so the major GC never tries to mark them.
+*/
+
 /* The minor GC may lock key fields of ephemerons, and other domains
    may complete minor GC and resume the mutator before they are unlocked.
 
@@ -92,7 +135,37 @@ CAMLprim value caml_weak_create (value len)
   return caml_ephe_create(len);
 }
 
-/**
+/* Note [Ephemerons and the mutator]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   The mutator reaches ephemerons only through the primitives in this file
+   (used by Weak, Ephemeron and Obj.Ephemeron). While the major GC runs
+   concurrently they maintain three properties.
+
+   (1) Reads darken. While marking (caml_marking_started()),
+   ephe_get_field darkens the key or data it returns. A value obtained
+   from an ephemeron may then be stored anywhere without breaking
+   snapshot-at-the-beginning, even if the ephemeron alone would not have
+   kept it alive. Darkening can create mark work on a domain that had
+   finished marking; caml_darken reopens marking there, which forces
+   another ephemeron round (Note [Ephemeron marking rounds] in weak.h).
+   The check primitives return no reference and do not darken.
+
+   (2) Writes need no deletion barrier. ephe_modify records young values
+   in the ephe_ref table (Note [Ephemerons at minor GC]) but never darkens
+   the value it overwrites. Keys are weak, so dropping one is always
+   allowed. An overwritten data value that the mutator never read is
+   reachable, if at all, only through this ephemeron, so losing it is the
+   weak semantics; if the mutator did read it during marking, (1) darkened
+   it. The new value needs nothing either: the mutator holds it, so the
+   snapshot already covers it. caml_ephe_blit_data is the exception: it
+   copies data between ephemerons without the mutator seeing it, and the
+   destination may already be on the [live] list, which ephe_mark does
+   not revisit. It therefore darkens the copied data itself.
+
+   (3) Cleaning appears atomic. In Phase_sweep_ephe the result of marking
+   is final: an UNMARKED key or data value is dead and will be freed by
+   the next cycle's sweep.
+
    Specificity of the cleaning phase (Phase_clean):
 
    The dead keys must be removed from the ephemerons and data removed
@@ -120,6 +193,8 @@ CAMLprim value caml_weak_create (value len)
      test because the removing of the data depend of the deadliness of the keys.
      We must always try to clean the whole ephemerons.
 
+   Keys can also be locked by a minor GC running on another domain, so
+   every key read goes through Ephe_key or caml_ephe_await_key.
  */
 
 /* If we are in Phase_sweep_ephe we need to check if the key
@@ -165,6 +240,7 @@ void caml_ephe_clean (value v) {
             /* Do not short-circuit the pointer */
           } else {
             Field(v, i) = child = f;
+            /* See Note [Ephemerons at minor GC]. */
             if (Is_block (f) && Is_young (f))
               add_to_ephe_ref_table(&Caml_state->minor_tables->ephe_ref, v, i);
             goto ephemeron_again;
@@ -204,6 +280,7 @@ static void clean_field (value e, mlsize_t offset)
     do_check_key_clean(e, offset);
 }
 
+/* See Note [Ephemerons and the mutator] and Note [Ephemerons at minor GC]. */
 Caml_inline void ephe_write_barrier (value e, mlsize_t offset, value v)
 {
   if (Is_block (v) && Is_young (v)){
@@ -297,6 +374,7 @@ static value ephe_get_field (value e, mlsize_t offset)
   if (elt == caml_ephe_none) {
     res = Val_none;
   } else {
+    /* See (1) in Note [Ephemerons and the mutator]. */
     if (caml_marking_started())
       caml_darken (Caml_state, elt, 0);
     res = caml_alloc_small (1, Tag_some);
@@ -434,6 +512,7 @@ CAMLprim value caml_ephe_blit_data (value es, value ed)
   /* [ed] may be in [Caml_state->ephe_info->live] list. The data value may be
      unmarked. The ephemerons on the live list are not scanned during ephemeron
      marking. Hence, unconditionally darken the data value. */
+  /* See (2) in Note [Ephemerons and the mutator]. */
   return Val_unit;
 }
 

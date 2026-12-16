@@ -91,6 +91,7 @@ static void st_bt_lock_release(bool other_threads_waiting) {
   /* Here we do want to signal the backup thread iff there's
      no thread waiting to be scheduled, and the backup thread is currently
      idle. */
+  /* See Note [Backup threads] in runtime/domain.c. */
   if (other_threads_waiting && caml_bt_is_in_blocking_section() == 0) {
     caml_bt_exit_ocaml();
   }

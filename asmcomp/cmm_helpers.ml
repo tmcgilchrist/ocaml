@@ -2290,6 +2290,7 @@ type binary_primitive = expression -> expression -> Debuginfo.t -> expression
 
 type assignment_kind = Caml_modify | Caml_initialize | Simple
 
+(* See Note [Write barrier] in runtime/memory.c. *)
 let assignment_kind
     (ptr: Lambda.immediate_or_pointer)
     (init: Lambda.initialization_or_assignment) =

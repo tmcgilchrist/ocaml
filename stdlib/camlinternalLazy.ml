@@ -25,6 +25,7 @@ exception Undefined
    CAS is successful. If the CAS fails, then the tag was observed to be
    something other than [lazy_tag] due to a concurrent mutator. In this case,
    the function returns [1]. *)
+(* See Note [Marking lazy values] in runtime/major_gc.c. *)
 external update_to_forcing : Obj.t -> int =
   "caml_lazy_update_to_forcing" [@@noalloc]
 

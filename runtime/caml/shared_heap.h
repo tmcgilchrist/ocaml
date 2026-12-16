@@ -71,6 +71,7 @@ typedef uintnat status;
 struct global_heap_state {
   status MARKED, UNMARKED, GARBAGE;
 };
+/* See Note [Colours and colour rotation] in major_gc.c. */
 extern struct global_heap_state caml_global_heap_state;
 
 /* CR mshinwell: ensure this matches [Emitaux] */
@@ -104,6 +105,7 @@ Caml_inline int is_not_markable(value v) {
   return Has_status_val(v, NOT_MARKABLE);
 }
 
+/* See Note [Major GC phases and mark delay] in major_gc.h. */
 Caml_inline status caml_allocation_status(void) {
   return
     caml_marking_started()
@@ -140,6 +142,7 @@ struct shared_heap_fast_data_s {
  * module.  Free blocks are run-length-encoded: the first block in a
  * run has the header word `POOL_FREE_HEADER(n)`, where `n` is the
  * number of other free blocks in the run. */
+/* See Note [Pools and free runs] in shared_heap.c. */
 #define POOL_BLOCK_FREE_HD(hd) \
   (Tag_hd(hd) == No_scan_tag && (Color_hd(hd) == NOT_MARKABLE))
 #define POOL_BLOCK_FREE_HP(p) (POOL_BLOCK_FREE_HD(Hd_hp(p)))
