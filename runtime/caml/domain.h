@@ -188,7 +188,7 @@ int caml_try_run_on_all_domains(
       Examples:
       - [caml_stw_empty_minor_heap] is a STW callback that empties the
         minor heap
-      - [stw_resize_minor_heap_reservation] is a STW callback that
+      - [stw_resize_minor_heaps_reservation] is a STW callback that
         resizes the memory reservation for the minor heap
 
    2. [*_from_stw] suffix for auxiliary functions that may only be
