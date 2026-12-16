@@ -166,7 +166,7 @@ CAMLprim value caml_weak_create (value len)
    is final: an UNMARKED key or data value is dead and will be freed by
    the next cycle's sweep.
 
-   Specificity of the cleaning phase (Phase_clean):
+   Specificity of the cleaning phase (Phase_sweep_ephe):
 
    The dead keys must be removed from the ephemerons and data removed
    when one of the keys is dead. Here we call it cleaning the ephemerons.
