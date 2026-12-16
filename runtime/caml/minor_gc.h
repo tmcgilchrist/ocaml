@@ -87,7 +87,7 @@ CAMLextern void caml_minor_collection (void);
 #endif
 
 #ifdef CAML_INTERNALS
-extern void caml_set_minor_heap_size (asize_t); /* size in bytes */
+extern void caml_set_minor_heap_size (asize_t); /* size in words */
 extern void caml_empty_minor_heap_no_major_slice_from_stw
   (caml_domain_state* domain, void* unused, int participating_count,
     caml_domain_state** participating); /* in STW */
