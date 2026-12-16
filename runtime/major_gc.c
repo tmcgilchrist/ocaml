@@ -203,11 +203,11 @@ uintnat caml_major_cycles_completed = 0;
    the cycle and _strictly decreases_ to 0.
 
    Domains created in a given cycle will not have any sweep work in that cycle.
-   Sweep changes GARBAGE coloured objects in the domain's own pools to FREE
-   (not a distinct colour; object header is set to 0) and adds them to the free
-   list. No object will have the GARBAGE colour in the domain's own pools since
-   the domain starts with an empty pool with no objects and new objects are
-   allocated with colour MARKED. Hence, they do not affect
+   Sweep turns GARBAGE objects in the domain's own pools into free blocks
+   (header POOL_FREE_HEADER: colour NOT_MARKABLE, tag No_scan_tag) and adds
+   them to the free list. A new domain starts with no pools, and allocates
+   UNMARKED or MARKED blocks, never GARBAGE ones, so it has nothing to sweep
+   and is not counted in
    [num_domains_to_sweep].
 
    Terminating domains terminate after sweeping is complete for their domain.
