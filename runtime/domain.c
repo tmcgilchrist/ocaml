@@ -175,24 +175,23 @@ static_assert(
               |                                             |
               v                                             |
        BT_ENTERING_OCAML  <-----------------+               |
-              |                             |               |
-(caml_enter_blocking_section)               |               |
-        [main thread]                       |               |
-              |                             |               |
-              |                             |               |
-              |               (caml_leave_blocking_section) |
-              |                       [main thread]         |
-              v                             |               |
-    BT_IN_BLOCKING_SECTION  ----------------+               |
-              |                                             |
-     (caml_domain_terminate)                                |
-        [main thread]                                       |
-              |                                             |
-              v                                             |
-        BT_TERMINATE                               (backup_thread_func)
-              |                                      [backup thread]
-              |                                             |
-              +---------------------------------------------+
+          |       |                         |               |
+          |  (caml_enter_blocking_section)  |               |
+          |       [main thread]             |               |
+          |       |                         |               |
+          |       |             (caml_leave_blocking_section) |
+          |       |                     [main thread]       |
+          |       v                         |               |
+          |   BT_IN_BLOCKING_SECTION  ------+               |
+          |                                                 |
+   (caml_domain_terminate, holding the domain lock)         |
+       [main thread]                                        |
+          |                                                 |
+          v                                                 |
+     BT_TERMINATE                                  (backup_thread_func)
+          |                                          [backup thread]
+          |                                                 |
+          +-------------------------------------------------+
 
  */
 #define BT_IN_BLOCKING_SECTION 0
