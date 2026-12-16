@@ -33,6 +33,7 @@ let overhead pool slot whsize =
   size maintain this property (by padding after the pool header). To be precise,
   slots whose size is a multiple of the cache line size are laid out in such a
   way, that their boundaries coincide with boundaries between cache lines.
+  See Note [Pools and free runs] in runtime/shared_heap.c.
 *)
 let size_required = function
   | 16 | 32 -> true

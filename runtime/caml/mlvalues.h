@@ -187,6 +187,7 @@ where 0 <= R <= 31 is HEADER_RESERVED_BITS, set with the
 #endif
 
 /* Color values are pre-shifted */
+/* See Note [Colours and colour rotation] in major_gc.c. */
 
 #define Color_hd(hd) ((hd) & HEADER_COLOR_MASK)
 #define Hd_with_color(hd, color) (((hd) &~ HEADER_COLOR_MASK) | (color))

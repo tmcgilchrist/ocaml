@@ -230,6 +230,7 @@ CAMLprim value caml_lazy_make_forward (value v)
   CAMLreturn (res);
 }
 
+/* See Note [Marking lazy values] in major_gc.c. */
 static int obj_update_tag (value blk, int old_tag, int new_tag)
 {
   header_t hd;

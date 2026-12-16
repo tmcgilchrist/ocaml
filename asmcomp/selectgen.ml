@@ -1157,6 +1157,7 @@ method emit_fundecl ~future_funcnames f =
   instr_seq <- dummy_instr;
   self#insert_moves env loc_arg rarg;
   let polled_body =
+    (* See Note [Polling and safepoints] in polling.ml. *)
     if Polling.requires_prologue_poll ~future_funcnames
          ~fun_name:f.Cmm.fun_name body
       then

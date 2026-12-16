@@ -604,6 +604,7 @@ let emit_instr env fallthrough i =
       | Double ->
           I.movsd (arg i 0) (addressing addr REAL8 i 1)
       end
+  (* See Note [Allocation triggers and young_limit] in domain_state.tbl. *)
   | Lop(Ialloc { bytes = n; dbginfo }) ->
       assert (n <= (Config.max_young_wosize + 1) * Arch.size_addr);
       if env.f.fun_fast then begin
@@ -634,6 +635,7 @@ let emit_instr env fallthrough i =
         def_label label;
         I.lea (mem64 NONE 8 R15) (res i 0)
       end
+  (* See Note [Polling and safepoints] in polling.ml. *)
   | Lop(Ipoll { return_label }) ->
       I.cmp (domain_field Domainstate.Domain_young_limit) r15;
       let gc_call_label = new_label () in

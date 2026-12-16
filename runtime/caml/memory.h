@@ -218,6 +218,7 @@ enum caml_alloc_small_flags {
 #define Alloc_small_enter_GC_no_track(dom_st, wosize)    \
   Alloc_small_enter_GC_flags(CAML_DONT_TRACK | CAML_FROM_C, dom_st, wosize)
 
+/* See Note [Allocation triggers and young_limit] in domain_state.tbl. */
 #define Alloc_small_with_reserved(result, wosize, tag, GC, reserved) do{    \
                                                 CAMLassert ((wosize) >= 1); \
                                           CAMLassert ((tag_t) (tag) < 256); \

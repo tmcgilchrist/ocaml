@@ -150,6 +150,7 @@ CAMLexport void caml_record_signal(int signal_number)
 }
 
 /* Management of blocking sections. */
+/* See Note [Backup threads] in domain.c. */
 
 static void caml_enter_blocking_section_default(void)
 {
@@ -257,6 +258,7 @@ caml_result caml_execute_signal_res(int signal_number)
 
 /* Arrange for a garbage collection to be performed as soon as possible */
 
+/* See (W3) in Note [Major GC phases and mark delay] in major_gc.h. */
 void caml_request_major_slice (int global)
 {
   if (global){

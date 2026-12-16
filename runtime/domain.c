@@ -104,12 +104,19 @@ static_assert(
 
    See the comments on [caml_try_run_on_all_domains_with_spin_work]
    below for more details on the synchronization mechanisms involved.
+   See Note [Stop-the-world sections].
 */
 
-/* For timely handling of STW requests, domains registered as STW
+/* Note [Backup threads]
+   ~~~~~~~~~~~~~~~~~~~~~~
+   For timely handling of STW requests, domains registered as STW
    participants must be careful to service STW interrupt requests. The
    compiler inserts "poll points" in mutator code, and the runtime
    uses a "backup thread" mechanism during blocking sections.
+
+   A domain whose thread is blocked in a system call (or waiting for a
+   lock, or sleeping) does not poll, so it would never join an STW
+   section and every other domain would wait for it.
 
    When the main C-stack for a domain enters a blocking call,
    a 'backup thread' becomes responsible for servicing the STW
@@ -120,6 +127,43 @@ static_assert(
 
    When the state for the backup thread is BT_IN_BLOCKING_SECTION
    the backup thread will service the STW section.
+
+   The [domain_lock] is the token for acting as the domain: whoever
+   holds it may use the domain's [caml_domain_state] and serve its STW
+   interrupts. [caml_enter_blocking_section] publishes
+   BT_IN_BLOCKING_SECTION and then releases the domain lock;
+   [caml_leave_blocking_section] publishes BT_ENTERING_OCAML and then
+   reacquires it. In state BT_IN_BLOCKING_SECTION, the backup thread
+   waits on [interruptor.cond]; [caml_send_interrupt] sets
+   [interrupt_pending] before broadcasting that condition under
+   [interruptor.lock], and the backup thread re-checks both the message
+   and [interrupt_pending] under the same lock before waiting, so no
+   wake-up is lost. On a pending interrupt it only *tries* to take the
+   domain lock: if the main thread has already taken it back, the main
+   thread will serve the interrupt itself at its next poll. With the
+   lock, the backup thread runs [stw_handler], i.e. the STW callback
+   and then [caml_poll_gc_work]: minor collections and major slices
+   can therefore run on the backup thread, as the domain, while the
+   main thread is blocked. Conversely, leaving a blocking section may
+   wait in [caml_acquire_domain_lock] until the backup thread has
+   finished; this is the intended hand-off.
+
+   Consequences:
+   (W1) STW callbacks and [caml_poll_gc_work] must not depend on the
+        identity of the OS thread: thread-local state other than
+        [caml_state] and [domain_self], the signal mask (the backup
+        thread blocks all signals), or systhreads' current thread
+        (see [caml_bt_is_self] in [caml_thread_interrupt_hook]).
+   (W2) Domain 0 gets its backup thread only when it first spawns a
+        domain: while it is alone, no STW section can wait for it.
+   (W3) With systhreads, the backup thread is told about a blocking
+        section only when no other systhread of the domain is waiting
+        for the master lock; otherwise that systhread will take the
+        domain lock and serve interrupts (see [st_bt_lock_release]).
+   (W4) A terminating domain sets BT_TERMINATE; the backup thread
+        acknowledges by setting BT_INIT. A new domain reusing the slot
+        waits for this acknowledgement in [install_backup_thread_exn]
+        before creating its own backup thread.
 
    The state machine for the backup thread (and its transitions)
    are:
@@ -203,6 +247,65 @@ typedef struct dom_internal dom_internal;
 
 static _Thread_local dom_internal* domain_self;
 static _Thread_local bool is_backup_thread;
+
+/* Note [Stop-the-world sections]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   A stop-the-world (STW) section runs one callback on every domain of
+   the participant set, [stw_domains.domains[0, active_domains)]. The
+   process has a single [stw_request] and at most one section at a
+   time. Its correctness rests on the following invariants.
+
+   (W1) Counting. A domain becomes leader by setting [stw_leader] while
+   holding [all_domains_lock]. Under the same lock it reads the
+   participant count into [num_domains], fills [participating] and
+   sets [interrupt_pending] on every other participant. The
+   participant set itself only changes under that lock: a domain
+   joins only when [stw_leader] is 0 ([domain_create]), and leaves
+   only when no interrupt is pending for it. Hence, observed under
+   [all_domains_lock], "my interrupt is pending" means exactly "a
+   section has counted me and I have not yet served it" (See
+   Note [Domain termination]).
+
+   (W2) Reuse of [stw_request]. [stw_leader] is cleared by the *last*
+   domain to return from the callback
+   ([decrement_stw_domains_still_processing]), not by the leader,
+   which may resume its mutator earlier. Until then nobody can become
+   leader, so no domain, however late, reads a [callback], [data],
+   [num_domains] or [barrier] state written for the next section.
+
+   (W3) The entry barrier [domains_still_running] is single-sense. It
+   is reset only by the leader of a synchronous section with more than
+   one participant, and released by the last domain to arrive, so it
+   is always released between sections. Asynchronous sections
+   ([sync == 0]) rely on this: their participants find the barrier
+   released in [stw_handler] and go straight to the callback. A new
+   variant that left the barrier unreleased would deadlock them.
+
+   (W4) Barriers inside callbacks use [stw_request.barrier], which is
+   sense-reversing and needs no reset between uses. The number of
+   parties passed to it must be the callback's [participating_count].
+   Only code followed by a barrier is protected from mutators: each
+   domain leaves the section as soon as its callback returns.
+
+   (W5) Requests are attempts. [caml_try_run_on_all_domains*] returns 0
+   without running the handler if there is already a leader or if
+   [all_domains_lock] is busy. The loser must not block on the lock,
+   since the winner may be waiting for it at the entry barrier; it
+   serves its own pending interrupt, if any, and returns. The leader
+   sets [stw_leader] before sending interrupts, so a loser may return
+   0 without having taken part in anything. Callers therefore loop on
+   a postcondition (a cycle counter has advanced, a size is large
+   enough), which another domain's section may well have established,
+   and not on the return value.
+
+   (W6) Callbacks must not run OCaml code (finalisers, signal
+   handlers), and they may run on the domain's backup thread (See
+   Note [Backup threads]).
+
+   See also the specification comment above
+   [caml_try_run_on_all_domains_with_spin_work], and the naming
+   conventions for STW code in domain.h.
+*/
 
 static struct {
   /* enter barrier for STW sections, participating domains arrive into
@@ -514,6 +617,15 @@ asize_t caml_norm_minor_heap_size (intnat wsize)
   by a STW section that first performs a minor collection and
   deallocates the arena of each domain. See
   [stw_resize_minor_heap_reservation].
+  In that section the last domain to reach the barrier unmaps the old
+  reservation and maps a new one, possibly at a different address;
+  each domain then commits a new arena of its *previous* size, from
+  its own thread (for NUMA locality).
+
+  The size of an arena is therefore a per-domain property: [Gc.set]
+  changes only the calling domain's arena (in [caml_set_minor_heap_size],
+  outside any STW section, once that arena is empty), while
+  [caml_minor_heap_max_wsz] is global and only ever grows.
 */
 
 /* Size of the virtual memory reservation for the minor heap, per domain. */
@@ -617,6 +729,7 @@ static int allocate_minor_heap_arena(asize_t wsize) {
   domain_state->young_ptr = domain_state->young_end;
   /* Trigger a GC poll when half of the minor heap arena is filled. At
      that point, a major slice is scheduled. */
+  /* See Note [Allocation triggers and young_limit] in domain_state.tbl. */
   domain_state->young_trigger = domain_state->young_start
          + (domain_state->young_end - domain_state->young_start) / 2;
   caml_memprof_set_trigger(domain_state);
@@ -874,6 +987,7 @@ static void domain_create(uintnat initial_minor_heap_wsize,
   /* Note: until we take d->domain_lock, the domain_state may still be
    * shared with a domain which is terminating (see
    * caml_domain_terminate). */
+  /* See Note [Domain termination]. */
 
   caml_plat_lock_blocking(&d->domain_lock);
 
@@ -1183,6 +1297,7 @@ backup_thread_func(void* v)
     CAMLassert (msg <= BT_TERMINATE);
     switch (msg) {
       case BT_IN_BLOCKING_SECTION:
+        /* See Note [Backup threads]. */
         /* Handle interrupts on behalf of the main thread:
          *  - must hold domain_lock to handle interrupts
          *  - need to guarantee no blocking so that backup thread
@@ -1639,6 +1754,7 @@ static void decrement_stw_domains_still_processing(void)
 {
   /* we check if we are the last to leave a stw section
      if so, clear the stw_leader to allow the new stw sections to start.
+     See (W2) in Note [Stop-the-world sections].
    */
   intnat am_last =
       atomic_fetch_add(&stw_request.num_domains_still_processing, -1) == 1;
@@ -1702,6 +1818,7 @@ static void stw_api_barrier(caml_domain_state* domain)
 static void stw_handler(caml_domain_state* domain)
 {
   CAML_EV_BEGIN(EV_STW_HANDLER);
+  /* See (W3) in Note [Stop-the-world sections]. */
   if (!caml_plat_barrier_is_released(&stw_request.domains_still_running)) {
     stw_api_barrier(domain);
   }
@@ -1818,6 +1935,7 @@ int caml_domain_is_in_stw(void) {
   If `sync` is zero, there is no entry barrier, so no synchronization
   happens. We still become the STW leader, so no other STW can
   interfere with this one.
+  See Note [Stop-the-world sections].
 */
 int caml_try_run_on_all_domains_with_spin_work(
   int sync,
@@ -2032,6 +2150,7 @@ intnat caml_find_index_of_running_domain(uintnat dom_unique_id)
    young_limit to -1 for immediate interruption) through which
    [young_limit] can be modified. We take care here of possible
    races. */
+/* See Note [Allocation triggers and young_limit] in domain_state.tbl. */
 void caml_reset_young_limit(caml_domain_state * dom_st)
 {
   /* An interrupt might have been queued in the meanwhile; the
@@ -2099,6 +2218,7 @@ static void stw_global_major_slice(
      right after the callback. */
 }
 
+/* See Note [Allocation triggers and young_limit] in domain_state.tbl. */
 void caml_poll_gc_work(void)
 {
   CAMLalloc_point_here;
@@ -2267,6 +2387,61 @@ static bool marking_and_sweeping_done(caml_domain_state *domain_state)
           && domain_state->sweeping_done);
 }
 
+/* Note [Domain termination]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~
+   A terminating domain must hand everything it owns to the surviving
+   domains, and must never leave an STW section short of a
+   participant. [caml_domain_terminate] proceeds in this order.
+
+   1. Set [interruptor.terminating], join the domain's other
+      systhreads and run the termination hooks: no OCaml code runs on
+      this domain afterwards. While [terminating] is set, STW sampling
+      of GC statistics clears this domain's sample instead of
+      refreshing it ([caml_collect_gc_stats_sample_stw]).
+
+   2. Loop: finish sweeping; empty the minor heap (an STW section,
+      which also serves any section that has already interrupted this
+      domain); finish marking; orphan ephemerons and finalisers.
+      Orphaning can create marking or sweeping work, so repeat until
+      both [marking_done] and [sweeping_done] hold: the major cycle
+      cannot end while this domain is still counted among the domains
+      that have marking or sweeping to do. Then orphan the shared
+      heap, which is valid only once it is fully swept.
+
+   3. Under [all_domains_lock], leave the participant set only if no
+      STW interrupt is pending. A pending interrupt means that a
+      section has counted this domain (see (W1) in
+      Note [Stop-the-world sections]): it must loop to step 2 and take
+      part, or that section's barriers would never fill. (The section
+      may also have started a new major cycle, hence the whole loop.)
+      Otherwise,
+      clear [running] and [terminating], [stop_active_domain], free
+      the minor heap arena, wake the backup thread, and emit
+      EV_DOMAIN_TERMINATE before releasing the lock: once the lock is
+      released, a runtime-events teardown section no longer waits for
+      this domain and could race with the write.
+
+   4. Tear down the rest (memprof, roots, ephemeron and finaliser
+      tables, major GC state, shared heap, minor tables, stacks) and
+      orphan the allocation statistics. This runs concurrently with
+      later STW sections, which no longer include this domain, so it
+      must not touch state "protected by STW". The slot may already
+      have been parked by a new [domain_create]; that is safe because
+      the domain lock is held throughout, and [domain_create] takes it
+      before touching the reused [caml_domain_state].
+
+   5. Stop the backup thread, release the domain lock, and only then
+      decrement [caml_num_domains_running], so that
+      [caml_domain_alone()] never enables a sequential fast path while
+      this domain's cleanup is still running.
+
+   The last domain ([last], from [caml_shutdown]) never leaves the
+   participant set and never decrements [caml_num_domains_running]:
+   it finishes the major cycle itself in step 2 and leaves the loop
+   after orphaning, then adopts all orphaned pools and finalises the
+   remaining heap.
+*/
+
 void caml_domain_terminate(bool last)
 {
   caml_domain_state* domain_state = domain_self->state;
@@ -2285,6 +2460,7 @@ void caml_domain_terminate(bool last)
   while (!finished) {
     caml_finish_sweeping();
 
+    /* See Note [Pointers between minor heaps] in minor_gc.c. */
     caml_empty_minor_heaps_once();
     /* Note: [caml_empty_minor_heaps_once] will also join any ongoing
        STW sections that has sent an interrupt to this domain. */
@@ -2296,6 +2472,7 @@ void caml_domain_terminate(bool last)
 
     /* Orphaning does not happen in [Phase_sweep_main]. */
     CAMLassert (caml_gc_phase != Phase_sweep_main);
+    /* See Note [Orphaned work never outlives a cycle] in major_gc.c. */
     caml_orphan_ephemerons(domain_state);
     caml_orphan_finalisers(domain_state);
 
@@ -2316,6 +2493,7 @@ void caml_domain_terminate(bool last)
     /* Orphan the local shared heap.
        This is only valid when [sweeping_done], and does
        not create any new major GC work. */
+    /* See Note [Orphaned pools] in shared_heap.c. */
     caml_orphan_shared_heap(domain_state->shared_heap);
     CAMLassert(marking_and_sweeping_done(domain_state));
 

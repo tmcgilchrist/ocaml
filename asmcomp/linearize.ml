@@ -144,6 +144,7 @@ let linear i n contains_calls =
     | Iop(Imove | Ireload | Ispill)
       when i.Mach.arg.(0).loc = i.Mach.res.(0).loc ->
         linear exit_info i.Mach.next n
+    (* See Note [Polling and safepoints] in polling.ml. *)
     | Iop((Ipoll { return_label = None; _ }) as op) ->
         (* If the poll call does not already specify where to jump to after
            the poll (the expected situation in the current implementation),

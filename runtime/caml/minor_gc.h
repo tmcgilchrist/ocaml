@@ -76,6 +76,7 @@ struct caml_minor_tables {
  * although may cause some slowdown. It must be a header value not
  * otherwise found on the minor heap, not using Infix_tag, and not
  * equal to In_progress_hd.  I suggest Make_header(0 ,0, 0x200). */
+/* See Note [Promotion protocol] in minor_gc.c. */
 #define Promoted_hd (Make_header(0, 0, 0))
 #define Is_promoted_hd(hd) ((hd) == Promoted_hd)
 

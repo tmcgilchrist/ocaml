@@ -300,6 +300,7 @@ CAMLextern int caml_try_realloc_stack (asize_t required_wsize);
 CAMLextern uintnat caml_get_init_stack_wsize(void);
 void caml_change_max_stack_size (uintnat new_max_wsize);
 void caml_maybe_expand_stack(void);
+/* See Note [Fiber stack lifetime] in fiber.c. */
 CAMLextern void caml_free_stack(struct stack_info* stk);
 CAMLextern void caml_free_stack_cache(struct stack_info** cache);
 
@@ -320,6 +321,7 @@ value caml_continuation_use (value cont);
    with caml_continuation_use. The GC must not be allowed to run
    between continuation_use and continuation_replace.
    Used for cloning continuations and continuation backtraces. */
+/* See Note [Continuation marking] in fiber.c. */
 void caml_continuation_replace(value cont, struct stack_info* stack);
 
 CAMLnoret CAMLextern void caml_raise_continuation_already_resumed (void);

@@ -45,6 +45,62 @@ struct global_heap_state caml_global_heap_state = {
   2 << HEADER_COLOR_SHIFT,
 };
 
+/* Note [Pools and free runs]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~
+   Blocks of at most SIZECLASS_MAX words, header included, live in pools.
+   A pool is POOL_WSIZE words, mapped with caml_mem_map, and holds blocks
+   of a single size class sz until it is released:
+
+     | struct pool | padding | slot 0 | slot 1 | ... | slot n-1 |
+       4 words       padding_sizeclass[sz] words         POOL_END ^
+
+   Every slot is whsize_sizeclass[sz] words. The padding goes after the
+   header, not at the end, so that the last slot ends exactly at POOL_END.
+   Pools are page-aligned, so a slot whose size divides POOL_WSIZE starts
+   at a multiple of its own size. caml_atomic_make_contended relies on this
+   to give an atomic a cache line of its own, which is why
+   tools/gen_sizeclasses.ml forces slot sizes 16 and 32.
+
+   A slot holds either a block (live, or garbage not yet swept) or nothing.
+   Consecutive free slots form a run. The first slot of a run has the
+   header POOL_FREE_HEADER(n), where n is the number of *further* free
+   slots in the run, and its field 0 holds the address of the next run (of its
+   header word), or 0. pool->next_obj points to the first run, and is
+   NULL when the pool is full. The other slots of a run are never read;
+   after sweeping merges runs they may still hold stale run headers.
+
+   Allocation takes the first slot of the first run. If n > 0 it writes
+   POOL_FREE_HEADER(n-1) and the link into the next slot, which becomes
+   the head of the run; if n = 0, next_obj follows the link. These few
+   lines are repeated in pool_allocate and in caml_compact_heap, and must
+   be kept in step.
+
+   POOL_BLOCK_FREE_HD recognises a free slot by tag No_scan_tag and
+   colour NOT_MARKABLE. The wosize field cannot be the marker, since it
+   holds the run length. The colour must be NOT_MARKABLE, the one pattern
+   that colour rotation never hands out, so that no rotation can turn a
+   free slot into GARBAGE, UNMARKED or MARKED. Code that walks a pool
+   (pool_sweep, calc_pool_stats, verify_pool, the compactor) must test
+   POOL_BLOCK_FREE_HD before using the wosize, and then skip n+1 slots.
+
+   (W1) No_scan_tag is also Abstract_tag. The encoding is sound only
+        because no block in a pool ever has both Abstract_tag and colour
+        NOT_MARKABLE. The only pool block that is ever NOT_MARKABLE is a
+        continuation (Cont_tag), briefly, while caml_darken_cont scans
+        its stack. A change that made other pool blocks NOT_MARKABLE could
+        make live blocks look free to the sweeper and the compactor.
+   (W2) A free slot must hold a header and a link, so slots are at least
+        2 words. Size class 0 (1-word slots) exists in the tables but is
+        never used: caml_shared_try_alloc asserts wosize > 0, and the
+        compactor starts at size class 1.
+   (W3) Nothing maps an address back to its pool: pools are reached only
+        through the lists of Note [Pool lists and sweeping]. So pools need
+        no alignment beyond the page, and pool->owner is checked only in
+        assertions.
+
+   Before #13616 (OCaml 5.5) a free slot had a zero header and every free
+   slot was linked individually.
+*/
 typedef struct pool {
   struct pool* next;
   value* next_obj;
@@ -69,6 +125,59 @@ typedef struct large_alloc {
 static_assert(sizeof(large_alloc) % sizeof(value) == 0, "");
 #define LARGE_ALLOC_HEADER_SZ sizeof(large_alloc)
 
+/* Note [Orphaned pools]
+   ~~~~~~~~~~~~~~~~~~~~~
+   When a domain terminates, its pools and large allocations cannot be
+   freed, because other domains may point into them, and no domain is left
+   to sweep them. caml_orphan_shared_heap moves them to the global lists
+   below: avail pools to global_avail_pools, full pools to
+   global_full_pools (with owner NULL), large allocations to global_large,
+   and the domain's heap statistics to pool_freelist.stats. Other domains
+   adopt them in two ways:
+
+   - lazily, one pool at a time: when pool_find finds no local pool with
+     a free slot, pool_global_adopt takes a global avail pool of that size
+     class, or failing that a global full pool, which it sweeps;
+   - eagerly, at the end of every major cycle: each domain's
+     caml_cycle_heap calls caml_adopt_all_orphan_heaps, and the first
+     domain to take the lock moves *all* orphans onto its own unswept
+     lists, to be swept in the new cycle.
+
+   Invariant: a pool or large allocation on a global list was swept in the
+   current major cycle. It holds because
+   (a) caml_domain_terminate orphans the heap only after the domain has
+       finished sweeping in the current cycle (caml_orphan_shared_heap
+       asserts that its unswept lists are empty), and before the domain
+       leaves the set of domains that take part in stop-the-world sections
+       (#14025); and
+   (b) every domain in that set runs caml_cycle_heap in the stop-the-world
+       section that ends every cycle, just after the colours rotate, so the
+       global lists are emptied before any domain can adopt from them.
+
+   pool_global_adopt relies on this when it installs a global avail pool
+   directly as a swept avail pool and allocates from its free runs. If an
+   orphan could stay on a global list across a rotation, it would be
+   adopted as swept while still holding GARBAGE blocks: these would not be
+   freed in that cycle, and at the following rotation they would take the
+   MARKED pattern (see Note [Pool lists and sweeping]). caml_compact_heap
+   asserts that the global lists are empty.
+
+   (W1) By the invariant, a global full pool has no GARBAGE block, and no
+        block becomes GARBAGE before the next rotation. So when
+        pool_global_adopt adopts a full pool and sweeps it, the sweep
+        cannot free a slot: the pool stays on full_pools and pool_find
+        goes on to pool_acquire. The step is harmless (the pool is swept
+        again in the next cycle like any other) but never helps the
+        allocation that triggered it.
+   (W2) One mutex, pool_freelist.lock, protects every field, including
+        the free list of empty pools (any size class, still mapped) and
+        the orphan statistics. The per-class heads are _Atomic only so
+        that pool_global_adopt can check for emptiness without the lock
+        (#12755).
+   (W3) Eager adoption hands all orphaned sweep work to whichever domain
+        locks first. It is also the only place where next_to_sweep is
+        reset for a new cycle.
+*/
 static struct {
   caml_plat_mutex lock;
   pool* free;
@@ -86,6 +195,63 @@ static struct {
   { NULL, },
   NULL
 };
+
+/* Note [Pool lists and sweeping]
+   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   Each domain owns one caml_heap_state. For every size class it keeps
+   four lists of pools, and each pool the domain owns is on exactly one:
+
+     avail_pools          swept in this cycle, has a free slot
+     full_pools           swept in this cycle, has no free slot
+     unswept_avail_pools  not yet swept in this cycle (was avail)
+     unswept_full_pools   not yet swept in this cycle (was full)
+
+   Large allocations are on swept_large or unswept_large in the same way.
+   The transitions are:
+
+   - caml_cycle_heap, run by every domain in the stop-the-world section
+     that ends a major cycle, moves avail to unswept_avail, full to
+     unswept_full and swept_large to unswept_large. It asserts that the
+     unswept lists are empty, then adopts all orphans (see Note [Orphaned
+     pools]), which also resets the sweep cursor next_to_sweep.
+   - pool_sweep pops the head of an unswept list, turns its GARBAGE blocks
+     into free slots, rebuilds its free runs (see Note [Pools and free
+     runs]) and pushes it onto avail or full. When caml_sweep calls it
+     (release_to_global_pool = 1), a pool that turns out to have no block
+     left goes to pool_freelist.free instead, for reuse by any size class.
+   - Allocation takes slots only from the head of avail_pools[sz]. When
+     that pool fills up, pool_allocate moves it to full_pools[sz].
+
+   Sweeping happens in caml_sweep, which works through the size classes in
+   order and then the large allocations, and on the allocation path:
+   pool_find sweeps unswept_avail pools of the class it needs until one
+   has a free slot. That path passes release_to_global_pool = 0, so an
+   empty pool is kept for the allocation that found it.
+
+   The lists must be empty of unswept pools when the colours rotate: the
+   rotation gives the old GARBAGE pattern to MARKED, so a GARBAGE block
+   left unswept would become MARKED, that is, look reachable, in the next
+   cycle. The major GC does not end a cycle until every domain has finished
+   sweeping (num_domains_to_sweep in major_gc.c), and caml_cycle_heap
+   asserts it.
+   The compactor relies on the result that no block is MARKED just after
+   the rotation (see Note [Compaction]).
+
+   (W1) pool_global_adopt and the new-pool path of pool_find overwrite
+        avail_pools[sz] without linking the old head. That is correct only
+        because pool_find calls them when avail_pools[sz] is NULL.
+   (W2) Sweep work. pool_sweep returns the words in slots that are still
+        occupied after the sweep; free runs and the garbage it frees count
+        nothing. large_alloc_sweep returns the block's size whether or not
+        it frees the block. So a pool holding only garbage and free slots
+        costs no budget, and one caml_sweep call may sweep many of them.
+        caml_sweep returns a positive value only once there is nothing
+        left to sweep, and its callers in major_gc.c use that to detect
+        the end of sweeping. Sweeping on the allocation path is credited
+        to sweep_work_done_between_slices.
+   (W3) A new large allocation goes straight onto swept_large, and so is
+        not swept in the cycle in which it was allocated.
+*/
 
 /* readable and writable only by the current thread */
 struct caml_heap_state {
@@ -145,6 +311,7 @@ static int move_all_pools(pool** src, _Atomic(pool*)* dst,
 }
 
 void caml_orphan_shared_heap(struct caml_heap_state* heap) {
+  /* See Note [Orphaned pools]. */
   int released = 0, released_large = 0;
 
   caml_plat_lock_blocking(&pool_freelist.lock);
@@ -336,6 +503,7 @@ static void pool_finalise(struct caml_heap_state* local, pool**,
    to satisfy an allocation */
 static pool* pool_global_adopt(struct caml_heap_state* local, sizeclass sz)
 {
+  /* See Note [Orphaned pools]. */
   pool* r = NULL;
   int adopted_pool = 0;
 
@@ -399,6 +567,7 @@ static pool* pool_global_adopt(struct caml_heap_state* local, sizeclass sz)
 }
 
 /* Allocating an object from a pool */
+/* See Note [Pool lists and sweeping]. */
 static pool* pool_find(struct caml_heap_state* local, sizeclass sz) {
   pool* r;
 
@@ -442,6 +611,7 @@ static void* pool_allocate(struct caml_heap_state* local, sizeclass sz) {
 
   if (!r) return 0;
 
+  /* See Note [Pools and free runs]. */
   p = r->next_obj;
   /* assert that p is inside the pool */
   CAMLassert(p >= (value*)POOL_FIRST_BLOCK(r, sz));
@@ -533,6 +703,7 @@ value* caml_shared_try_alloc(struct caml_heap_state* local, mlsize_t wosize,
 }
 
 /* Sweeping of the major heap shared pools */
+/* See Note [Pool lists and sweeping]. */
 static intnat pool_sweep(struct caml_heap_state* local, pool** plist,
                          sizeclass sz, int release_to_global_pool) {
   uintnat work = 0;
@@ -722,6 +893,7 @@ static void large_alloc_finalise(struct caml_heap_state* local) {
 static void verify_swept(struct caml_heap_state*);
 
 intnat caml_sweep(struct caml_heap_state* local, intnat work) {
+  /* See Note [Pool lists and sweeping]. */
   /* Sweep local pools */
   while (work > 0 && local->next_to_sweep < NUM_SIZECLASSES) {
     sizeclass sz = local->next_to_sweep;
@@ -1144,6 +1316,66 @@ static void compact_update_ephe_list(volatile value *ephe_p)
   }
 }
 
+/* Note [Compaction]
+   ~~~~~~~~~~~~~~~~~
+   caml_compact_heap moves live blocks out of sparsely used pools so that
+   those pools can be returned to the operating system. It runs only on
+   request: Gc.compact finishes three major cycles and asks for compaction
+   at the end of the third. Nothing triggers it automatically. It runs on
+   every domain in parallel, in the stop-the-world section that ends a
+   major cycle (stw_try_cycle_all_domains in major_gc.c), after the minor
+   heaps have been emptied, the colours rotated and caml_cycle_heap called.
+   At that point:
+
+   - each domain's pools are all on its unswept_avail and unswept_full
+     lists, the global orphan lists are empty (see Note [Orphaned pools]),
+     there are no young values, and no domain can allocate;
+   - every block in a pool is UNMARKED (it survived the cycle), GARBAGE
+     (it died in it) or free. No block is MARKED: MARKED is the pattern
+     that GARBAGE had before the rotation, and sweeping finished before
+     the cycle ended (see Note [Pool lists and sweeping]).
+
+   So the compactor uses MARKED to mean "evacuated: field 0 is the
+   forwarding pointer". It has four phases, separated by global barriers:
+
+   1. Evacuate. For each size class, consider only unswept_avail pools.
+      Count the free slots and UNMARKED blocks of each, keep the shortest
+      prefix of the list whose free slots can hold the UNMARKED blocks of
+      the rest, and evacuate the rest: copy each UNMARKED block into a free
+      slot of the first kept pool (moving it to unswept_full when it fills
+      up), store the new address in field 0 of the old copy and recolour
+      the old header MARKED. GARBAGE blocks in evacuated pools are swept
+      on the spot: custom finalisers run and the statistics are updated.
+   2. Forward. Each domain rewrites every pointer to a MARKED block, using
+      compact_update_value, in its roots (with finaliser values), memprof
+      roots, every UNMARKED block of its pools and large allocations
+      (continuation stacks via caml_scan_stack) and its ephemeron lists.
+      One domain also does the global roots. The barrier before this phase
+      is needed because blocks point into other domains' pools.
+   3. Release. Each domain unmaps its evacuated pools (pool_free). The
+      barrier before it ensures that no domain still reads a forwarding
+      pointer.
+   4. One domain unmaps every pool on pool_freelist.free.
+
+   (W1) Large allocations, full pools and NOT_MARKABLE blocks never move;
+        compact_update_value leaves pointers to them unchanged. Free
+        slots, never GARBAGE slots, are destinations, so garbage in kept
+        and full pools waits for the next sweep. That is why Gc.compact
+        compacts at the end of the last of three cycles, when little
+        garbage is left (see Note [Why Gc.full_major runs three cycles]).
+   (W2) Fields of GARBAGE blocks are not updated and may point into
+        unmapped pools afterwards. Nothing reads them: the sweeper reads
+        only the header, and a custom finaliser sees no OCaml fields.
+   (W3) Ephemerons have Abstract_tag, so the scan of phase 2 skips their
+        fields; compact_update_ephe_list updates their links, data and
+        keys. No orphaned ephemerons remain at the end of a cycle.
+   (W4) An Infix pointer is forwarded through its enclosing closure, whose
+        field 0 holds the forwarding pointer, and the offset re-added.
+   (W5) Each domain compacts only the pools it owns; there is no
+        balancing between domains. Pools are kept in list order, not by
+        occupancy.
+*/
+
 /* Compact the heap for the given domain. Run in parallel for all domains. */
 
 void caml_compact_heap(caml_domain_state* domain_state,
@@ -1366,6 +1598,7 @@ void caml_compact_heap(caml_domain_state* domain_state,
             value* new_p = to_pool->next_obj;
             CAMLassert(POOL_BLOCK_FREE_HP(new_p));
             /* if there are free blocks after this, use those */
+            /* See Note [Pools and free runs]. */
             mlsize_t wosize = Wosize_hp(new_p);
             if( wosize > 0 ) {
               /* copy the header and free pointer over */
@@ -1457,6 +1690,7 @@ void caml_compact_heap(caml_domain_state* domain_state,
   caml_do_roots(&compact_update_value, 0, NULL, Caml_state, 1);
 
   /* Memprof roots and "weak" pointers to tracked blocks */
+  /* See Note [Memprof tracked blocks are weak] in memprof.c. */
   caml_memprof_scan_roots(&compact_update_value, 0, NULL,
                           Caml_state, true);
 
@@ -1636,6 +1870,7 @@ static void verify_swept (struct caml_heap_state* local) {
   CAMLassert(local->stats.large_blocks == large_stats.live_blocks);
 }
 
+/* See Note [Colours and colour rotation] in major_gc.c. */
 void caml_cycle_heap_from_stw_single (void) {
   struct global_heap_state oldg = caml_global_heap_state;
   struct global_heap_state newg;
@@ -1647,6 +1882,7 @@ void caml_cycle_heap_from_stw_single (void) {
 }
 
 void caml_cycle_heap(struct caml_heap_state* local) {
+  /* See Note [Pool lists and sweeping] and Note [Orphaned pools]. */
   caml_gc_log("Cycling heap [%02d]", local->owner->id);
   for (sizeclass i = 0; i < NUM_SIZECLASSES; i++) {
     CAMLassert(local->unswept_avail_pools[i] == NULL);

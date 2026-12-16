@@ -69,6 +69,7 @@ typedef uintnat status;
 struct global_heap_state {
   status MARKED, UNMARKED, GARBAGE;
 };
+/* See Note [Colours and colour rotation] in major_gc.c. */
 extern struct global_heap_state caml_global_heap_state;
 
 /* CR mshinwell: ensure this matches [Emitaux] */
@@ -102,6 +103,7 @@ Caml_inline int is_not_markable(value v) {
   return Has_status_val(v, NOT_MARKABLE);
 }
 
+/* See Note [Major GC phases and mark delay] in major_gc.h. */
 Caml_inline status caml_allocation_status(void) {
   return
     caml_marking_started()
