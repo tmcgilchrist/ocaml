@@ -447,8 +447,9 @@ static uintnat sweep_work_done_between_slices(void)
  * _that_ ephemeron must scan its "todo" list again.
  *
  * For this reason, ephemeron marking in each major GC cycle proceeds
- * in a number of "rounds". A new round is begun whenever a domain
- * empties its mark stack. Ephemeron marking for a major GC cycle can
+ * in a number of "rounds". A new round is begun when the last domain
+ * with marking work empties its mark stack. Ephemeron marking for a
+ * major GC cycle can
  * only be concluded when every domain with ephemerons to mark reaches
  * the end of ephemeron marking _for the same round_, without newly
  * marking anything on that round.
