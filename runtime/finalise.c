@@ -234,7 +234,7 @@ caml_result caml_final_do_calls_res(void)
 /* Call a scanning_action [f] on [x]. */
 #define Call_action(f,d,x) (*(f)) ((d), (x), &(x))
 
-/* Called my major_gc for marking roots */
+/* Called by major_gc for marking roots */
 void caml_final_do_roots
   (scanning_action act, scanning_action_flags fflags, void* fdata,
    caml_domain_state* d, int do_val)
