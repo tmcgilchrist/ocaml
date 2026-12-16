@@ -1035,7 +1035,7 @@ static uintnat work_counter_at_sweep_start;
 static uintnat latest_sweep_allocs;
 
 /* Small-memory mode: at the end of sweeping, we will not switch to
-   Phase_mark_and_sweep_main (and thus will stay in idle mode) until
+   Phase_sweep_and_mark_main (and thus will stay in the Idle sub-state) until
    work_counter has reached this value. */
 static atomic_uintnat work_counter_min_before_mark;
 
