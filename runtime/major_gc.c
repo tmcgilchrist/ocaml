@@ -682,7 +682,7 @@ static intnat ephe_sweep (caml_domain_state* domain_state, intnat budget)
    caml_mark_roots_stw therefore adopts all orphaned work, in its barrier,
    when the next marking starts: these orphans may hold roots, and they must
    be on some domain's lists before marking does anything (see Note
-   [invariants on orphaned ephmerons] in caml_mark_roots_stw).
+   [invariants on orphaned ephemerons] in caml_mark_roots_stw).
 
    Why this works:
    - Ephemerons are orphaned in a state that needs no further ephemeron work
@@ -2105,7 +2105,7 @@ void caml_mark_roots_stw (int participant_count,
 
     latest_sweep_allocs = diffmod (work_counter, work_counter_at_sweep_start);
 
-    /* Note [invariants on orphaned ephmerons]:
+    /* Note [invariants on orphaned ephemerons]:
        Here we adopt orphaned work from domains that were spawned and
        terminated in the previous cycle. There must be no orphaned
        work remaining when this phase change takes place because
