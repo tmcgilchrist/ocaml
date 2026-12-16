@@ -335,7 +335,7 @@ CAMLprim value caml_gc_compaction(value v)
   CAML_EV_BEGIN(EV_EXPLICIT_GC_COMPACT);
   CAMLassert (v == Val_unit);
   caml_result result = Result_unit;
-  /* We do a full major before this compaction. See [caml_full_major_res] for
+  /* We do a full major before this compaction. See [gc_full_major_res] for
      why this needs three iterations. */
   for (int i = 0; i < 3; i++) {
     caml_finish_major_cycle(i == 2);
