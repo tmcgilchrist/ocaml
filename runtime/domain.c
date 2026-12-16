@@ -969,12 +969,10 @@ static void domain_create(uintnat initial_minor_heap_wsize,
   /* If the chosen domain slot has not been previously used, allocate a fresh
      domain state. Otherwise, reuse it.
 
-     Reusing the slot ensures that the GC stats are not lost:
-     - Heap stats are moved to the free list on domain termination,
-       so we don't reuse those stats (caml_init_shared_heap will reset them)
-     - But currently there is no orphaning process for allocation stats,
-       we just reuse the previous stats from the previous domain
-       with the same index.
+     A reused domain state carries no GC stats over from the previous
+     domain with the same index: on termination, heap stats are
+     orphaned by [caml_orphan_shared_heap], allocation stats by
+     [caml_orphan_alloc_stats], and the sampled stats are cleared.
   */
   if (d->state == NULL) {
     /* FIXME: Never freed. Not clear when to. */
