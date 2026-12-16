@@ -2872,8 +2872,8 @@ static void stw_finish_major_cycle (caml_domain_state* domain, void* arg,
   /* We are in a STW critical section here. There is no obvious call
      to a barrier at the end of the callback, but the [while] loop
      will only terminate when [caml_major_cycles_completed] is
-     incremented, and this happens in [cycle_all_domains] inside
-     a barrier. */
+     incremented, and this happens in [cycle_major_heap_from_stw_single]
+     inside a barrier. */
   request_mark_phase();
   caml_empty_minor_heap_no_major_slice_from_stw
     (domain, (void*)0, participating_count, participating);
