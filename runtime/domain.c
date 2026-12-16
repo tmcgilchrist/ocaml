@@ -227,7 +227,10 @@ Caml_inline void interruptor_set_pending(struct interruptor *s)
 { atomic_store_release(&s->interrupt_pending, 1); }
 
 struct dom_internal {
-  /* readonly fields, initialised and never modified */
+  /* [id] is set once by [caml_init_domains]; [state] is allocated
+     when the slot is first used and reused afterwards; [tid] is
+     written by [domain_thread_func] and [caml_domain_spawn] (and
+     currently never read). */
   int id;
   caml_plat_thread tid;
   caml_domain_state* state;
