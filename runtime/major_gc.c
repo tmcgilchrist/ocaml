@@ -1870,8 +1870,8 @@ Caml_inline header_t mark_header(value block, header_t hd, status marked)
 again:
   marked_hd = With_status_hd(hd, marked);
   if (Tag_hd(hd) == Lazy_tag || Tag_hd(hd) == Forcing_tag) {
-    /* To detect and mitigate a race against some other domain
-     * short-circuiting a lazy block, we compare-and-swap */
+    /* To avoid undoing a concurrent tag change by a domain forcing
+     * this lazy block, we compare-and-swap */
     if (!atomic_compare_exchange_strong(Hp_atomic_val(block), &hd, marked_hd)) {
       hd = Hd_val(block);
       goto again;
