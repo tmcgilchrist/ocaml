@@ -909,7 +909,7 @@ intnat caml_sweep(struct caml_heap_state* local, intnat work) {
     }
   }
 
-  /* Sweep global pools */
+  /* Sweep large allocations */
   while (work > 0 && local->unswept_large) {
     work -= large_alloc_sweep(local);
   }
