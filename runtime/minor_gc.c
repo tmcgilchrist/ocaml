@@ -501,6 +501,112 @@ static mopup_result oldify_mopup (struct oldify_state* st, int do_ephemerons)
   return result;
 }
 
+/* Ephemerons at minor GC when a single domain participates.
+
+   With several domains, [oldify_mopup] promotes ephemeron data
+   unconditionally, because whether a key survives is only known once
+   every domain has finished promoting (see above). When this domain is
+   the only participant, no other domain can promote anything, so we can
+   use the precise rule instead, as OCaml 4 did: after all roots have
+   been promoted, promote the data of an ephemeron only if none of its
+   keys is a young block that has not been promoted, and repeat until no
+   more data is promoted, since promoted data can keep other keys alive.
+   The remaining young keys are then dead: we clear them and the data of
+   their ephemerons. The data is never promoted, so it is freed by this
+   minor collection rather than by a later major one. */
+
+/* Follow the key [k] as [oldify_one] would. Returns false if [k] is a
+   young block that has not been promoted (so far). Otherwise returns
+   true and stores in [*res] the value that should replace [k]. A
+   one-field Forward block is never promoted itself when [oldify_one]
+   short-circuits it, so we follow it to its forwardee. */
+static bool ephe_minor_key_alive(value k, value *res)
+{
+  while (Is_block(k) && Is_young(k)) {
+    header_t hd = Hd_val(k);
+    mlsize_t infix_offset = 0;
+    if (Tag_hd(hd) == Infix_tag) {
+      infix_offset = Infix_offset_hd(hd);
+      k -= infix_offset;
+      hd = Hd_val(k);
+    }
+    if (Is_promoted_hd(hd)) {
+      *res = Field(k, 0) + infix_offset;
+      return true;
+    }
+    if (Tag_hd(hd) != Forward_tag || Wosize_hd(hd) != 1) return false;
+    value f = Field(k, 0);
+    if (Is_block(f)) {
+      tag_t ft = Tag_val(Is_promoted_hd(Hd_val(f)) ? Field(f, 0) : f);
+      if (ft == Forward_tag || ft == Lazy_tag ||
+          ft == Forcing_tag || ft == Double_tag)
+        return false; /* not short-circuited, so copied only if reachable */
+    }
+    k = f;
+  }
+  *res = k;
+  return true;
+}
+
+static bool ephe_minor_keys_alive(value ephe)
+{
+  mlsize_t size = Wosize_val(ephe);
+  for (mlsize_t i = CAML_EPHE_FIRST_KEY; i < size; i++) {
+    value k = Field(ephe, i), unused;
+    if (k != caml_ephe_none && !ephe_minor_key_alive(k, &unused))
+      return false;
+  }
+  return true;
+}
+
+static void ephe_minor_alone(struct oldify_state* st)
+{
+  struct caml_ephe_ref_table *table = &st->domain->minor_tables->ephe_ref;
+  bool redo;
+
+  /* Promote the data of ephemerons whose keys are all alive, until no
+     more can be promoted. */
+  do {
+    redo = false;
+    for (struct caml_ephe_ref_elt *re = table->base; re < table->ptr; re++) {
+      if (re->offset != CAML_EPHE_DATA_OFFSET) continue;
+      value d = Ephe_data(re->ephe);
+      if (!(Is_block(d) && Is_young(d)) || !ephe_minor_keys_alive(re->ephe))
+        continue;
+      value new_d;
+      oldify_one(st, d, &new_d);
+      atomic_store_relaxed(Ephe_data_addr(re->ephe), new_d);
+      redo = true;
+    }
+    if (redo) (void)oldify_mopup(st, 0);
+  } while (redo);
+
+  /* Nothing more will be promoted: clean the ephemerons. Every young key
+     has an entry, so visiting only each entry's own field is enough,
+     which matters for weak arrays with many keys. A dead key clears the
+     key and the data; a live one is updated to its new address. */
+  for (struct caml_ephe_ref_elt *re = table->base; re < table->ptr; re++) {
+    if (re->offset == CAML_EPHE_DATA_OFFSET) continue;
+    atomic_value *key = Op_atomic_val(re->ephe) + re->offset;
+    value k = atomic_load_relaxed(key), new_k;
+    if (!(Is_block(k) && Is_young(k))) continue; /* done, old or none */
+    if (ephe_minor_key_alive(k, &new_k)) {
+      atomic_store_relaxed(key, new_k);
+    } else {
+      atomic_store_relaxed(key, caml_ephe_none);
+      atomic_store_relaxed(Ephe_data_addr(re->ephe), caml_ephe_none);
+    }
+  }
+
+#ifdef DEBUG
+  /* Young data was either promoted above, or cleared with a dead key. */
+  for (struct caml_ephe_ref_elt *re = table->base; re < table->ptr; re++) {
+    value d = Ephe_data(re->ephe);
+    CAMLassert(!(Is_block(d) && Is_young(d)));
+  }
+#endif
+}
+
 void caml_empty_minor_heap_domain_clear(caml_domain_state* domain)
 {
   struct caml_minor_tables *minor_tables = domain->minor_tables;
@@ -668,8 +774,12 @@ caml_empty_minor_heap_promote(caml_domain_state* domain,
                           domain, false);
   CAML_EV_END(EV_MINOR_MEMPROF_ROOTS);
 
+  /* When this domain is alone, ephemerons are handled after the local
+     roots by [ephe_minor_alone]. */
+  bool alone = participating_count == 1;
+
   CAML_EV_BEGIN(EV_MINOR_REMEMBERED_SET_PROMOTE);
-  mopup_result mopup_result = oldify_mopup (&st, 1); /* promoting ephemerons */
+  mopup_result mopup_result = oldify_mopup (&st, !alone);
   result.locked_ephemerons = mopup_result.locked_ephemerons;
   CAML_EV_END(EV_MINOR_REMEMBERED_SET_PROMOTE);
   CAML_EV_END(EV_MINOR_REMEMBERED_SET);
@@ -701,6 +811,12 @@ caml_empty_minor_heap_promote(caml_domain_state* domain,
   (void)oldify_mopup (&st, 0); /* ignore result as we're not doing ephemerons */
   CAML_EV_END(EV_MINOR_LOCAL_ROOTS_PROMOTE);
   CAML_EV_END(EV_MINOR_LOCAL_ROOTS);
+
+  if (alone) {
+    CAML_EV_BEGIN(EV_MINOR_EPHE_CLEAN);
+    ephe_minor_alone(&st);
+    CAML_EV_END(EV_MINOR_EPHE_CLEAN);
+  }
 
   caml_shared_add_pool_stats(domain->shared_heap,
                              st.pool_live_blocks,
