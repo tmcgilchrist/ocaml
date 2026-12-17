@@ -1,0 +1,11 @@
+stack key keeps data: ok
+data intact: ok
+data referencing key: key cleared: ok
+data referencing key: data cleared: ok
+chain: first data: ok
+chain: second key: ok
+chain: second data: ok
+dead key: cleared: ok
+dead key: data not promoted: ok
+forced lazy key keeps data: ok
+infix key keeps data: ok
